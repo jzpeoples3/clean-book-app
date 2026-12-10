@@ -86,6 +86,7 @@
       <div id="fStall" class="note warn" hidden></div>
     </div>
     <ol id="fStages" class="stages"></ol>
+    <div id="fCheck" class="note warn" hidden></div>
     <div id="liveBox" class="note" hidden style="margin-top:12px">
       <b>🎧 Listen now</b> <span class="hint">starts in seconds and makes the next lines while you listen (free, on this phone)</span>
       <div class="row" style="margin-top:6px"><select id="liveCh" style="max-width:100%"></select><button id="liveGo">▶ Listen now</button><button class="secondary" id="livePause" disabled>Pause</button><button class="secondary" id="liveSkip" disabled>Skip ›</button><button class="secondary" id="liveStopB" disabled>Stop</button></div>
@@ -2608,7 +2609,7 @@ function deepgramStream(samples, p, key) {
     const url = 'wss://api.deepgram.com/v1/listen?model=nova-3&language=en&encoding=linear16&sample_rate=16000&channels=1&punctuate=true&smart_format=true&interim_results=false';
     let ws; try { ws = new WebSocket(url, ['token', key]); } catch (e) { return reject(e); }
     ws.binaryType = 'arraybuffer';
-    const words = []; let opened = false, closed = false, sendDone = false;
+    const words = []; let opened = false, closed = false, sendDone = false, gotMeta = false;
     const timer = setInterval(() => { if (sttStop && !closed) { try { ws.close(); } catch {} } }, 1000);
     ws.onopen = async () => {
       opened = true;
@@ -2626,6 +2627,7 @@ function deepgramStream(samples, p, key) {
     };
     ws.onmessage = ev => {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type === 'Metadata') gotMeta = true;
       if (m.type === 'Results' && m.is_final) {
         const alt = m.channel && m.channel.alternatives && m.channel.alternatives[0];
         if (alt) for (const w of alt.words || []) words.push({ start: p.start + w.start, end: p.start + w.end, text: w.punctuated_word || w.word, word: true });
@@ -2642,6 +2644,7 @@ function deepgramStream(samples, p, key) {
         return reject(new Error(`Deepgram refused the request (${why}). Check your key, and that your free credit isn't used up (console.deepgram.com → Billing). Finished parts are saved.`));
       if (!opened) return reject(Object.assign(new Error(ev.code === 1006 ? 'Deepgram refused the connection. Press Test key next to the Deepgram key to see exactly why. Finished parts are saved.' : `Deepgram closed the connection (${why}).`), { dgRefused: true }));
       if (!sendDone) return reject(new Error(`Deepgram stopped early (${why}).`));
+      if (ev.code !== 1000 && !gotMeta) return reject(new Error(`Deepgram stopped before finishing this part (${why}).`)); // retried, never saved half-empty
       resolve(words);
     };
   });
@@ -2708,12 +2711,24 @@ async function autoEngine(samples, p) {
     } finally { autoSlots[pick]--; }
   }
 }
+// a part that has plenty of sound but almost no words was probably cut off: worth redoing
+const wordCount = out => (out || []).reduce((n, w) => n + (w.word ? 1 : String(w.text || '').split(/\s+/).filter(Boolean).length), 0);
+const suspiciouslyEmpty = (out, seconds) => seconds > 45 && wordCount(out) < seconds * 0.25;
+function loudShare(samples) { let loud = 0, n = 0; for (let i = 0; i + 8000 <= samples.length; i += 8000) { let e = 0; for (let k = i; k < i + 8000; k += 4) e += samples[k] * samples[k]; n++; if (Math.sqrt(e / 2000) > 0.01) loud++; } return n ? loud / n : 0; }
+const shortParts = new Map(); // part number -> seconds, for the chapter check
 const ENGINES = {
   auto: (samples, p) => autoEngine(samples, p),
   async deepgram(samples, p) {
     const key = cleanKey($('sttDeepgramKey').value);
+    let best = null;
     for (let attempt = 0; ; attempt++) {
-      try { return await deepgramStream(samples, p, key); }
+      try {
+        const out = await deepgramStream(samples, p, key), secs = samples.length / 16000;
+        if (!best || wordCount(out) > wordCount(best)) best = out;
+        if (suspiciouslyEmpty(best, secs) && loudShare(samples) > 0.3 && attempt < 2) { rateNote = `A part came back almost empty, redoing it (${attempt + 1})…`; sttStatus(rateNote); await pausableSleep(2); rateNote = ''; continue; }
+        if (suspiciouslyEmpty(best, secs)) shortParts.set(p.i, secs); else shortParts.delete(p.i);
+        return best;
+      }
       catch (e) {
         if (e instanceof PauseSignal || attempt >= 4 || /refused/.test(e.message)) throw e;
         rateNote = `Deepgram connection dropped, retrying (${attempt + 1})…`; sttStatus(rateNote);
@@ -2895,6 +2910,9 @@ $('sttGo').onclick = async () => {
     const key = jobKey(f);
     const saved = await idb.all(key);
     const results = new Map(); for (const [k, v] of saved) results.set(+k.slice(key.length), v);
+    let redo = 0;
+    for (const [i, v] of [...results]) { const q = plan[i]; if (q && suspiciouslyEmpty(v, q.end - q.start)) { results.delete(i); redo++; } }
+    if (redo) sttStatus(`Redoing ${redo} part(s) that came back almost empty last time…`);
     const skip = new Set(results.keys());
     liveRun = { results, plan, chapters, name: f.name.replace(/\.[^.]+$/, '') };
     autoState = { k: 0, t: 0 }; koSampleDone = false;
@@ -3062,6 +3080,27 @@ function fWatch() {
   if (flow.st.book && flow.st.book.state === 'run') flow.st.book.text = $('abStatus').textContent;
   fProgress();
   fRender();
+  if (!flow.lastCheck || Date.now() - flow.lastCheck > 5000) { flow.lastCheck = Date.now(); try { const n = chapterCheck(); $('fCheck').hidden = !n.length; $('fCheck').innerHTML = n.length ? '<b>Chapter check</b><ul>' + n.map(x => `<li>${esc(x)}</li>`).join('') + '</ul>' : ''; } catch (e) { console.error(e); } }
+}
+// Chapter check: chapters that came out nearly empty, and why
+function chapterCheck() {
+  if (!book) return [];
+  const notes = [], chs = liveRun && liveRun.chapters || [], total = audioMeta && audioMeta.duration;
+  book.docs.forEach((d, di) => {
+    let all = 0, kept = 0;
+    d.blocks.forEach((b, bi) => { if (b.heading) return; const w = blockText(b).split(/\s+/).filter(Boolean).length; all += w; if (!isCut(di, bi)) kept += w; });
+    let ci = chs.findIndex(c => (c.title || '') === d.title); if (ci < 0 && chs.length === book.docs.length) ci = di;
+    const dur = ci >= 0 ? ((chs[ci + 1] ? chs[ci + 1].start : total) || 0) - chs[ci].start : 0;
+    const growing = liveRun && $('sttGo').disabled && di >= book.docs.length - 1;
+    if (!growing && dur > 60 && all < dur * 0.25) notes.push(`"${d.title}": ${fmtTime(dur)} of audio, but only ${all} word${all === 1 ? '' : 's'} came back from transcription. Press Start to redo it.`);
+    else if (all > 100 && kept < all * 0.5) notes.push(`"${d.title}": ${Math.round((1 - kept / all) * 100)}% was cut as a sex scene. If that's wrong, open Advanced → Results and untick it.`);
+  });
+  // chapters with no words at all don't even get a heading in the transcript
+  if (chs.length && liveRun && !$('sttGo').disabled) chs.forEach((c, ci) => {
+    const dur = ((chs[ci + 1] ? chs[ci + 1].start : total) || 0) - c.start;
+    if (dur > 60 && !book.docs.some(d => d.title === (c.title || `Chapter ${ci + 1}`))) notes.push(`"${c.title || 'Chapter ' + (ci + 1)}": ${fmtTime(dur)} of audio, but nothing came back from transcription. Press Start to redo it.`);
+  });
+  return notes;
 }
 function cleanSummary() {
   if (!lastReport) return '';
@@ -3210,7 +3249,7 @@ $('fStart').onclick = async () => {
   } catch (e) {
     console.error(e); $('fMsg').textContent = e.message || String(e);
   } finally {
-    clearInterval(fTimer); flow.on = false; flow.voicing = false; fWatch(); fWake(false);
+    clearInterval(fTimer); flow.on = false; flow.voicing = false; flow.lastCheck = 0; fWatch(); fWake(false);
     $('fStart').disabled = false; $('fPause').disabled = true;
   }
 };
