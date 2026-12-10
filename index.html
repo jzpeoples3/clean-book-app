@@ -1805,7 +1805,7 @@ async function load(device) {
   if (!loading) loading = (async () => {
     const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
     let dev = device;
-    if (dev === 'auto') dev = (self.navigator && navigator.gpu && await navigator.gpu.requestAdapter().catch(() => null)) ? 'webgpu' : 'wasm';
+    if (dev === 'auto') dev = (self.navigator && navigator.gpu && await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null)) ? 'webgpu' : 'wasm';
     const opts = { dtype: dev === 'webgpu' ? 'fp32' : 'q8', device: dev,
       progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', pct: p.loaded / p.total }); } };
     try { tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', opts); }
@@ -1838,7 +1838,8 @@ self.onmessage = async e => {
 // Kokoro runs in a pool of workers: on a processor, several at once (one per pair of cores), on a graphics chip, one.
 let koSeq = 0, koDev = null; const koWaiting = new Map(), koPool = [];
 function koTarget() {
-  if (koDev !== 'wasm') return 1; // not known yet, or the graphics chip (fast on its own)
+  if (koDev === 'webgpu') return 2; // graphics chip: two workers keep it busy
+  if (koDev !== 'wasm') return 1; // not known yet
   const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
   return Math.max(1, Math.min(6, Math.floor(cores / 2), Math.floor(mem / 1.5)));
 }
@@ -1849,7 +1850,7 @@ function koMake() {
   w.onmessage = e => {
     const m = e.data;
     if (m.type === 'progress') { beat(); if (!koDev) abStatus(`Downloading the Kokoro voice model (first time only)… ${Math.round(m.pct * 100)}%`); return; }
-    if (m.type === 'ready') { const first = !koDev; koDev = m.device; if (first) koInfo = m.device === 'webgpu' ? 'graphics chip' : `${koTarget()} processor workers at once`; return; }
+    if (m.type === 'ready') { const first = !koDev; koDev = m.device; if (first) koInfo = m.device === 'webgpu' ? 'graphics chip' : `${koTarget()} processor workers at once; graphics chip not available to this page`; return; }
     const job = koWaiting.get(m.id); if (!job) return; koWaiting.delete(m.id); w.busy--; w.jobs.delete(m.id);
     m.type === 'done' ? job.res(m.mp3) : job.rej(new Error('Kokoro: ' + m.message + (/fetch|network|import/i.test(m.message) ? ' (Check your internet connection. The first run downloads the voice model.)' : '')));
   };
@@ -2871,7 +2872,7 @@ async function localPipe() {
   if (asrPipe && asrModel === model) return asrPipe;
   sttStatus('Loading the speech model (first time only)…');
   const T = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
-  const gpu = !!navigator.gpu && !!(await navigator.gpu.requestAdapter().catch(() => null));
+  const gpu = !!navigator.gpu && !!(await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null));
   try { if (!gpu && T.env && T.env.backends && T.env.backends.onnx && T.env.backends.onnx.wasm) T.env.backends.onnx.wasm.proxy = true; } catch {}
   asrPipe = await T.pipeline('automatic-speech-recognition', model, {
     device: gpu ? 'webgpu' : 'wasm', dtype: gpu ? 'fp32' : 'q8',
