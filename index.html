@@ -1776,10 +1776,10 @@ async function makeAudiobook(opts = {}) {
           catch (e) { if (!(e instanceof PauseSignal)) err = err || e; return; }
           done++; prog.value = done;
           const rate = (Date.now() - t0) / 1000 / Math.max(1, done - cached);
-          abStatus((opts.sample ? 'Free Kokoro sample: ' : opts.stream ? 'Voicing finished chapters: ' : '') + `Making chapter ${made + 1} of ${chapters.length} · line ${done} of ${total}` + (done > cached + 3 ? ` · about ${fmtTime(rate * (total - done))} left` : ''));
+          abStatus((opts.sample ? 'Free Kokoro sample: ' : opts.stream ? 'Voicing finished chapters: ' : '') + (e === 'kokoro' && koInfo ? `(${koInfo}) ` : '') + `Making chapter ${made + 1} of ${chapters.length} · line ${done} of ${total}` + (done > cached + 3 ? ` · about ${fmtTime(rate * (total - done))} left` : ''));
         }
       };
-      await Promise.all(e === 'kokoro' ? [worker()] : [worker(), worker(), worker()]);
+      await Promise.all(Array.from({ length: e === 'kokoro' ? koTarget() : 3 }, () => worker()));
       if (err) throw err;
       if (parts.some(p => !p)) break; // paused mid-chapter
       const blob = new Blob(parts, { type: 'audio/mpeg' });
@@ -1809,7 +1809,8 @@ async function load(device) {
     const opts = { dtype: dev === 'webgpu' ? 'fp32' : 'q8', device: dev,
       progress_callback: p => { if (p.status === 'progress' && p.total) postMessage({ type: 'progress', pct: p.loaded / p.total }); } };
     try { tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', opts); }
-    catch (e) { if (dev !== 'webgpu') throw e; tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { ...opts, dtype: 'q8', device: 'wasm' }); }
+    catch (e) { if (dev !== 'webgpu') throw e; dev = 'wasm'; tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', { ...opts, dtype: 'q8', device: 'wasm' }); }
+    postMessage({ type: 'ready', device: dev });
     return tts;
   })();
   return loading;
@@ -1834,22 +1835,35 @@ self.onmessage = async e => {
     postMessage({ type: 'done', id: m.id, mp3: mp3.buffer }, [mp3.buffer]);
   } catch (err) { postMessage({ type: 'error', id: m.id, message: String((err && err.message) || err) }); }
 };`;
-let koWorker = null, koSeq = 0; const koWaiting = new Map();
-function koStart() {
-  if (koWorker) return koWorker;
-  // the MP3 encoder is pasted into the worker itself (pages opened from a file can't load extra scripts into workers)
-  koWorker = new Worker(URL.createObjectURL(new Blob([document.getElementById('lameSrc').textContent + '\n' + KO_WORKER], { type: 'text/javascript' })));
-  koWorker.onmessage = e => {
-    const m = e.data;
-    if (m.type === 'progress') { beat(); abStatus(`Downloading the Kokoro voice model (first time only)… ${Math.round(m.pct * 100)}%`); return; }
-    const w = koWaiting.get(m.id); if (!w) return; koWaiting.delete(m.id);
-    m.type === 'done' ? w.res(m.mp3) : w.rej(new Error('Kokoro: ' + m.message + (/fetch|network|import/i.test(m.message) ? ' (Check your internet connection. The first run downloads the voice model.)' : '')));
-  };
-  koWorker.onerror = e => { for (const w of koWaiting.values()) w.rej(new Error('Kokoro stopped: ' + (e.message || 'worker error'))); koWaiting.clear(); koWorker = null; };
-  return koWorker;
+// Kokoro runs in a pool of workers: on a processor, several at once (one per pair of cores), on a graphics chip, one.
+let koSeq = 0, koDev = null; const koWaiting = new Map(), koPool = [];
+function koTarget() {
+  if (koDev !== 'wasm') return 1; // not known yet, or the graphics chip (fast on its own)
+  const cores = navigator.hardwareConcurrency || 2, mem = navigator.deviceMemory || 4;
+  return Math.max(1, Math.min(6, Math.floor(cores / 2), Math.floor(mem / 1.5)));
 }
+function koMake() {
+  // the MP3 encoder is pasted into the worker itself (pages opened from a file can't load extra scripts into workers)
+  const w = new Worker(URL.createObjectURL(new Blob([document.getElementById('lameSrc').textContent + '\n' + KO_WORKER], { type: 'text/javascript' })));
+  w.busy = 0; w.jobs = new Set();
+  w.onmessage = e => {
+    const m = e.data;
+    if (m.type === 'progress') { beat(); if (!koDev) abStatus(`Downloading the Kokoro voice model (first time only)… ${Math.round(m.pct * 100)}%`); return; }
+    if (m.type === 'ready') { const first = !koDev; koDev = m.device; if (first) koInfo = m.device === 'webgpu' ? 'graphics chip' : `${koTarget()} processor workers at once`; return; }
+    const job = koWaiting.get(m.id); if (!job) return; koWaiting.delete(m.id); w.busy--; w.jobs.delete(m.id);
+    m.type === 'done' ? job.res(m.mp3) : job.rej(new Error('Kokoro: ' + m.message + (/fetch|network|import/i.test(m.message) ? ' (Check your internet connection. The first run downloads the voice model.)' : '')));
+  };
+  w.onerror = e => {
+    for (const id of w.jobs) { const job = koWaiting.get(id); if (job) { koWaiting.delete(id); job.rej(new Error('Kokoro stopped: ' + (e.message || 'worker error'))); } }
+    koPool.splice(koPool.indexOf(w), 1);
+  };
+  koPool.push(w); return w;
+}
+let koInfo = '';
 function koGen(text, voice) {
-  const w = koStart(), id = ++koSeq;
+  while (koPool.length < koTarget()) koMake();
+  const w = koPool.reduce((a, b) => (a.busy <= b.busy ? a : b)), id = ++koSeq;
+  w.busy++; w.jobs.add(id);
   return new Promise((res, rej) => { koWaiting.set(id, { res, rej }); w.postMessage({ id, text, voice, device: $('koDevice').value }); });
 }
 // Automatic free sample: the first 5 real chapters (opening credits and other short bits are skipped)
