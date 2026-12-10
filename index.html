@@ -224,7 +224,7 @@
     <section>
       <h2><span class="n">7</span>Voices</h2>
       <p class="hint">Speakers are found from names and pronouns near each quote ("…," Sarah said / Morgan shrugged. "…" / he said). Gender is guessed from the pronouns used after each name. The narration is read in the voice of the scene's point-of-view character, and status screens and system messages get their own System voice. Fix anything that's wrong below, then press Refresh script.</p>
-      <div class="note"><label class="inline"><input type="checkbox" id="aiCheck" checked> <b>AI speaker check</b> (free, uses your Groq key): an AI reads each finished chapter, puts back the quotation marks a transcript loses, and works out who says each line, their gender, the point of view and System messages. It runs by itself after transcription.</label>
+      <div class="note"><label class="inline"><input type="checkbox" id="aiCheck" checked> <b>AI check</b> (free, uses your Groq key): an AI reads each finished chapter, puts back the quotation marks a transcript loses, works out who says each line, their gender, the point of view and System messages, rewrites any spellcasting as energy calls, replaces swears the word list misses, and double-checks sex scenes. It runs by itself after transcription.</label>
         <div id="aiStatus" class="hint"></div></div>
       <div class="grid2" style="margin-bottom:10px">
         <label for="povName">First-person "I" is</label><input type="text" id="povName" value="Main character">
@@ -1047,6 +1047,7 @@ async function runAll(analyze, quiet) {
     const swearCounts = new Map(), magicCounts = new Map();
     const swearChanges = [], magicChanges = [];
     let paraCount = 0;
+    for (const e of aiEditLog || []) { const m = e.why === 'magic' ? magicCounts : swearCounts; m.set(e.x.toLowerCase(), (m.get(e.x.toLowerCase()) || 0) + 1); (e.why === 'magic' ? magicChanges : swearChanges).push({ di: e.di, x: e.x, y: e.y + '  (AI)' }); }
     book.docs.forEach((d, di) => d.blocks.forEach((b, bi) => {
       const t0 = blockText(b);
       swapInBlock(b, swapRules, swearCounts);
@@ -1919,7 +1920,8 @@ $('abColab').onclick = () => {
 // ---------- AI speaker check (free Groq model, uses the Groq key) ----------
 // Sends each finished chapter to a free AI model that finds the spoken lines, who says them, the point of view
 // and System messages. Results are saved, so each chapter is only ever checked once.
-const AI_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b'];   // each has its own free daily allowance
+const AI_MODELS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'];   // each has its own free allowance, so they share the work
+const aiDeadModels = new Set(); const aiInflight = new Set(); let aiDirty = false, aiReapplying = false;
 const AI_LIMITS = { tpm: 8000, tpd: 200000, rpm: 30, rpd: 1000 };
 const aiMem = new Map();      // chapter hash -> result
 let aiQueue = [], aiRunning = false, aiCast = JSON.parse(localStorage.getItem('cbf-ai-cast') || '{}'); // name -> gender, kept per book
@@ -1970,7 +1972,8 @@ Return JSON exactly like:
  "cast":[{"name":"Name","gender":"male|female|unknown"}],
  "lines":[{"p":paragraph number,"speaker":"Name","start":"first 4 words of the spoken words","end":"last 4 words of the spoken words"}],
  "system":[paragraph numbers that are System or game-interface messages, e.g. level ups, quests, status screens],
- "explicit":[paragraph numbers with explicit sexual content]}
+ "explicit":[paragraph numbers with explicit sexual content],
+ "edits":[{"p":paragraph number,"from":"exact words copied from the paragraph","to":"replacement","why":"swear|magic"}]}
 
 Rules:
 - "lines" lists only words spoken aloud (or said telepathically) by a character, in order. Quotation marks may be missing in transcripts, so use the meaning.
@@ -1978,26 +1981,36 @@ Rules:
 - A paragraph can contain several lines and several speakers. Narration and "he said" tags are not part of a line.
 - Use each character's usual name, matching the known characters when it's the same person. Use "Unknown" if you truly can't tell.
 - Include every character who speaks in "cast", with their gender from pronouns and context.
+- "edits" cleans the book for a family-friendly reader. Copy "from" exactly from the paragraph (a short phrase, at most 12 words), and give the "to" that replaces it:
+  * swear: every curse word, profanity, slur or crude word, including variants, spellings and bleeped forms (f***, sh*t, effing, damn, hell as a curse, bastard, bitch, ass, crap, piss, bloody, goddamn, "Jesus Christ"/"oh my God" used as a curse). Replace with a mild word that fits: friggin, dang, darn, heck, crud, jerk, butt, gosh, shoot, oh my gosh.
+  * magic: every reference to spellcasting or magic: spell(s), casting, cast a spell, magic, magical, mana, incantation, cantrip, sorcery, enchant, hex, curse (as magic), witchcraft, wizardry. Rewrite it as an energy call with correct grammar, e.g. "cast a spell" -> "made an energy call", "a fireball spell" -> "a fireball energy call", "her magic" -> "her energy", "mana" -> "energy", "spellcaster" -> "energy caller", "magical" -> "energy-charged". Keep ability names and the rest of the sentence unchanged.
+  * Do not change anything else. Use [] when nothing needs changing.
 - "explicit" lists paragraphs that describe sex acts, sexual touching (for example grabbing or fondling a breast), sexual nudity, arousal, or crude sexual comments. Do NOT list violence, gore, injuries, monsters biting or eating someone, armor (a breastplate), clothing, a simple kiss or hug, or romance without sexual detail. Use [] when there is none.`;
 }
 async function aiCall(prompt) {
   const key = $('sttGroqKey').value.trim();
-  const est = Math.ceil(prompt.length / 3.5) + 1800;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    // pick the first model with allowance left, or wait for the earliest one
-    const whens = AI_MODELS.map(m => aiWhen(m, est));
+  const est = Math.ceil(prompt.length / 3.5) + 1600;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    // pick a model with allowance left, or wait for the earliest one
+    const models = AI_MODELS.filter(m => !aiDeadModels.has(m)); if (!models.length) throw new Error('no AI model is available');
+    const whens = models.map(m => aiWhen(m, est));
     let mi = whens.findIndex(t => t <= Date.now());
     if (mi < 0) { const t = Math.min(...whens); await aiSleepUntil(t, 'Pacing to stay under the free AI limits.'); mi = whens.indexOf(t); }
-    const model = AI_MODELS[mi];
+    const model = models[mi];
+    aiRecord(model, est); // reserve it now, so parallel requests don't overshoot the limit
     const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, temperature: 0.1, max_tokens: 1800, reasoning_effort: 'low', response_format: { type: 'json_object' },
+      body: JSON.stringify({ model, temperature: 0.1, max_tokens: 3000, ...(/gpt-oss/.test(model) ? { reasoning_effort: 'low' } : {}), response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: AI_SYSTEM }, { role: 'user', content: prompt }] })
     });
     if (res.status === 429) { aiRecord(model, AI_LIMITS.tpm); const ra = +(res.headers.get && res.headers.get('retry-after')) || 30; await aiSleepUntil(Date.now() + ra * 1000, 'The free AI limit was reached.'); continue; }
-    if (!res.ok) { const t = await res.text(); if (res.status >= 500) { await new Promise(r => setTimeout(r, 5000)); continue; } throw new Error(`AI said: ${res.status} ${t.slice(0, 150)}`); }
+    if (!res.ok) {
+      const t = await res.text(); if (res.status >= 500) { await new Promise(r => setTimeout(r, 5000)); continue; }
+      if (res.status === 401) throw new Error(`AI said: ${res.status} ${t.slice(0, 150)}`);
+      aiDeadModels.add(model); console.warn('AI model unavailable, using the others:', model, res.status, t.slice(0, 150)); continue; // e.g. a model that was retired
+    }
     const j = await res.json(); beat();
-    aiRecord(model, (j.usage && j.usage.total_tokens) || est);
+    aiRecord(model, ((j.usage && j.usage.total_tokens) || est) - est);
     const txt = j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '';
     try { return JSON.parse(txt.replace(/^```(json)?|```$/g, '').trim()); } catch { if (attempt < 2) continue; throw new Error('The AI reply was not valid JSON.'); }
   }
@@ -2005,11 +2018,11 @@ async function aiCall(prompt) {
 }
 async function aiChapter(paras) {
   // chunks of about 2,500 words so each request fits the free per-minute allowance
-  const out = { pov: {}, cast: {}, lines: [], system: [], explicit: [] };
+  const out = { pov: {}, cast: {}, lines: [], system: [], explicit: [], edits: [] };
   let i = 0;
   while (i < paras.length) {
     let j = i, words = 0;
-    while (j < paras.length && (words < 2500 || j === i)) { words += paras[j].split(' ').length; j++; }
+    while (j < paras.length && (words < 1800 || j === i)) { words += paras[j].split(' ').length; j++; }
     aiProg.p = i; aiProg.n = paras.length;
     const r = await aiCall(aiPrompt(paras.slice(i, j), i, { ...aiCast, ...out.cast }));
     const pov = String(r.pov || 'none').trim(); out.pov[pov] = (out.pov[pov] || 0) + (j - i);
@@ -2017,6 +2030,7 @@ async function aiChapter(paras) {
     for (const l of r.lines || []) if (l && Number.isInteger(+l.p) && +l.p >= i && +l.p < j) out.lines.push({ p: +l.p, speaker: String(l.speaker || 'Unknown').trim(), start: String(l.start || ''), end: String(l.end || '') });
     for (const p of r.system || []) if (+p >= i && +p < j) out.system.push(+p);
     for (const p of r.explicit || []) if (+p >= i && +p < j) out.explicit.push(+p);
+    for (const x of r.edits || []) if (x && Number.isInteger(+x.p) && +x.p >= i && +x.p < j && x.from && typeof x.to === 'string' && x.from !== x.to) out.edits.push({ p: +x.p, from: String(x.from), to: String(x.to), why: /magic/i.test(x.why) ? 'magic' : 'swear' });
     i = j;
   }
   const povName = Object.entries(out.pov).sort((a, b) => b[1] - a[1])[0];
@@ -2034,36 +2048,53 @@ async function aiSchedule() {
   for (const di of aiFinishedDocs()) {
     const d = book.docs[di]; const raw = d.rawForAi;
     if (!raw || !d.rawParas || raw.length < 200) continue; // the AI reads the original wording, before swaps
-    const k = await hashKey('ai2|' + raw);
-    if (aiMem.has(k) || aiQueue.some(q => q.k === k)) continue;
+    const k = await hashKey('ai3|' + raw);
+    if (aiMem.has(k) || aiInflight.has(k) || aiQueue.some(q => q.k === k)) continue;
     const saved = await aiDb.get(k);
     if (saved) { aiMem.set(k, saved); continue; }
     aiQueue.push({ k, raw, title: d.title, paras: d.rawParas });
   }
   if (!aiRunning && aiQueue.length) aiWork();
 }
-async function aiWork() {
-  aiRunning = true; let done = 0; aiProg = { done: 0, total: aiQueue.length, p: 0, n: 0 };
+async function aiReapply() {
+  // put AI results into the book (one at a time, even when several chapters finish together)
+  if (aiReapplying) return; aiReapplying = true;
   try {
-    while (aiQueue.length) {
-      const q = aiQueue[0];
-      aiProg.total = done + aiQueue.length; aiProg.p = 0;
-      aiStatus(`AI speaker check: "${q.title}" (${aiQueue.length} chapter${aiQueue.length > 1 ? 's' : ''} to go)…`);
-      const r = await aiChapter(q.paras);
-      for (const [n, g] of Object.entries(r.cast)) if (g !== 'unknown' || !aiCast[n]) aiCast[n] = g;
-      localStorage.setItem('cbf-ai-cast', JSON.stringify(aiCast));
-      aiMem.set(q.k, r); await aiDb.put(q.k, r); aiQueue.shift(); done++; aiProg.done = done; beat();
-      // re-apply to the book so tags, voices and the sample use the AI result
+    while (aiDirty) {
+      aiDirty = false;
       while (runBusy) await new Promise(res => setTimeout(res, 300));
       await runAll(!$('reportSec').hidden && !$('analysis').hidden, true);
       if (liveRun) try { maybeKokoroSample(partialText(liveRun)); } catch {}
     }
-    aiStatus(done ? `AI speaker check finished for ${done} chapter(s). Speakers, genders and point of view come from it.` : '');
+  } finally { aiReapplying = false; }
+}
+async function aiWork() {
+  aiRunning = true; let done = 0, failed = null; aiProg = { done: 0, total: aiQueue.length, p: 0, n: 0 };
+  const worker = async () => {
+    while (aiQueue.length && !failed) {
+      const q = aiQueue.shift(); aiInflight.add(q.k);
+      aiProg.total = done + aiQueue.length + aiInflight.size;
+      aiStatus(`AI check: "${q.title}" (${aiQueue.length + aiInflight.size} chapter${aiQueue.length + aiInflight.size > 1 ? 's' : ''} to go)…`);
+      try {
+        const r = await aiChapter(q.paras);
+        for (const [n, g] of Object.entries(r.cast)) if (g !== 'unknown' || !aiCast[n]) aiCast[n] = g;
+        localStorage.setItem('cbf-ai-cast', JSON.stringify(aiCast));
+        aiMem.set(q.k, r); await aiDb.put(q.k, r); done++; aiProg.done = done; beat();
+        aiDirty = true; aiReapply().catch(console.error);
+      } catch (e) { failed = failed || e; }
+      finally { aiInflight.delete(q.k); }
+    }
+  };
+  try {
+    await Promise.all([worker(), worker(), worker()]); // three chapters at once, paced to the free limits
+    while (aiReapplying || aiDirty) await new Promise(r => setTimeout(r, 300));
+    if (failed) throw failed;
+    aiStatus(done ? `AI check finished for ${done} chapter(s): speakers, point of view, sex scenes, swears and spellcasting.` : '');
   } catch (e) {
-    console.error(e); aiStatus(`AI speaker check stopped: ${e.message}. Using the built-in tagger for the rest.`, true); aiQueue = [];
+    console.error(e); aiStatus(`AI check stopped: ${e.message}. Using the built-in word lists and tagger for the rest.`, true); aiQueue = [];
   } finally { aiRunning = false; }
 }
-const aiBusy = () => aiRunning || aiQueue.length > 0;
+const aiBusy = () => aiRunning || aiQueue.length > 0 || aiInflight.size > 0 || aiReapplying;
 // Find the AI's start/end words in the paragraph and wrap that span in quotation marks
 const normW = w => w.toLowerCase().replace(/[^a-z0-9']/g, '');
 function wordsWithPos(t) { const out = []; const re = /\S+/g; let m; while ((m = re.exec(t))) { const n = normW(m[0]); if (n) out.push({ n, s: m.index, e: m.index + m[0].length }); } return out; }
@@ -2076,11 +2107,13 @@ function findSeq(ws, phrase, from) {
   }
   return bestScore >= 0.6 ? best : -1;
 }
+let aiEditLog = null;
 async function applyAi() {
+  aiEditLog = [];
   // called on a fresh book before word swaps: insert quotes and remember who speaks each one
   if (!$('aiCheck').checked || !book) return;
   for (const d of book.docs) {
-    d.rawParas = d.blocks.map(b => rawText(b).replace(/\s+/g, ' ').trim()); d.rawForAi = chapterRaw(d); d.aiKey = await hashKey('ai2|' + d.rawForAi);
+    d.rawParas = d.blocks.map(b => rawText(b).replace(/\s+/g, ' ').trim()); d.rawForAi = chapterRaw(d); d.aiKey = await hashKey('ai3|' + d.rawForAi);
     const r = aiMem.get(d.aiKey) || await aiDb.get(d.aiKey); if (!r) continue;
     aiMem.set(d.aiKey, r); d.ai = r;
     const byP = new Map(); for (const l of r.lines) { if (!byP.has(l.p)) byP.set(l.p, []); byP.get(l.p).push(l); }
@@ -2101,6 +2134,16 @@ async function applyAi() {
       for (const sp of spans) { out += t.slice(pos, sp.s) + '“' + t.slice(sp.s, sp.e).replace(/^["“]|["”]$/g, '') + '”'; pos = sp.e; }
       b.text = out + t.slice(pos); b.aiSpeakers = spans.map(sp => sp.who);
     });
+    // AI clean-up edits: swears and spellcasting the word lists may miss
+    d.aiEdits = { swear: 0, magic: 0 };
+    for (const x of r.edits || []) {
+      const b = d.blocks[x.p]; if (!b || b.el || typeof b.text !== 'string') continue;
+      const at = b.text.toLowerCase().indexOf(x.from.toLowerCase()); if (at < 0) continue;
+      const orig = b.text.slice(at, at + x.from.length);
+      let to = x.to; if (/^[A-Z]/.test(orig) && /^[a-z]/.test(to)) to = to[0].toUpperCase() + to.slice(1);
+      b.text = b.text.slice(0, at) + to + b.text.slice(at + x.from.length); d.aiEdits[x.why]++;
+      (aiEditLog || (aiEditLog = [])).push({ di: book.docs.indexOf(d), x: orig, y: to, why: x.why });
+    }
   }
 }
 
@@ -2205,7 +2248,7 @@ function save(blob, name) {
 // ================= audiobook transcription =================
 const STT = {
   auto: { price: 0.26, label: 'Automatic', speed: 'with a Deepgram key, usually 15 to 40 minutes for a 15-hour book; Groq and this device chip in alongside.', piece: 600, workers: 5 },
-  deepgram: { price: 0.26, label: 'Deepgram', speed: 'usually 15 to 40 minutes for a 15-hour book (it listens about 10 to 40 times faster than real time, four parts at once). No waiting for limits.', piece: 600, workers: 4 },
+  deepgram: { price: 0.26, label: 'Deepgram', speed: 'usually 10 to 25 minutes for a 15-hour book (the original compressed audio is sent, eight parts at once, so there is little to upload). No waiting for limits.', piece: 600, workers: 8 },
   groq:   { price: 0.04, label: 'Groq', speed: 'usually 2 to 6 minutes for a 15-hour book on a paid Groq plan. The free plan allows about 2 hours of audio per hour (8 per day), so a full book on the free plan takes most of a day; the page waits and carries on by itself.', piece: 600, workers: 4 },
   eleven: { price: 0.20, label: 'ElevenLabs Scribe', speed: 'usually 5 to 15 minutes for a 15-hour book.', piece: 600, workers: 3 },
   openai: { price: 0.36, label: 'OpenAI Whisper', speed: 'usually 10 to 25 minutes for a 15-hour book.', piece: 600, workers: 4 },
@@ -2472,6 +2515,17 @@ async function* pieceAudio(f, meta, plan, skip) {
     yield skip.has(p.i) ? { p, skipped: true } : { p, samples: all.subarray(a, b) };
   }
 }
+// The original compressed bytes of each piece (no decoding): for sending to Deepgram as-is
+async function* pieceBytes(f, meta, plan, skip) {
+  for (const p of plan) {
+    if (skip.has(p.i)) { yield { p, skipped: true }; continue; }
+    if (meta.kind === 'mp4') { yield { p, bytes: await mp4Range(f, meta, p.start, p.end) || new ArrayBuffer(0) }; continue; }
+    const bps = (f.size - meta.id3) / meta.duration;
+    const a = Math.max(meta.id3, Math.floor(meta.id3 + p.start * bps)), b = Math.min(f.size, Math.ceil(meta.id3 + p.end * bps));
+    yield { p, bytes: await f.slice(a, b).arrayBuffer() };
+  }
+}
+const canSendCompressed = meta => (meta.kind === 'mp4' && !!meta.asc) || (meta.kind === 'mp3' && !!meta.duration);
 // One planned piece, read on its own (used by the on-device helper working from the end)
 async function pieceAt(f, meta, p) {
   if (meta.kind === 'mp4') { const buf = await mp4Range(f, meta, p.start, p.end); return buf ? decode16k(buf) : new Float32Array(0); }
@@ -2604,15 +2658,25 @@ function groqEstimate(remainingSecs) {
 }
 // Deepgram's normal upload API doesn't accept requests from web pages, but its streaming API does,
 // so each part is streamed (faster than real time) over a WebSocket.
-function deepgramStream(samples, p, key) {
+function deepgramStream(samples, p, key, bytes) {
   return new Promise((resolve, reject) => {
-    const url = 'wss://api.deepgram.com/v1/listen?model=nova-3&language=en&encoding=linear16&sample_rate=16000&channels=1&punctuate=true&smart_format=true&interim_results=false';
+    // compressed audio (AAC from M4B, or MP3) is sent as-is: Deepgram reads the format itself, and there's 4x less to upload
+    const url = 'wss://api.deepgram.com/v1/listen?model=nova-3&language=en&punctuate=true&smart_format=true&interim_results=false' + (bytes ? '' : '&encoding=linear16&sample_rate=16000&channels=1');
     let ws; try { ws = new WebSocket(url, ['token', key]); } catch (e) { return reject(e); }
     ws.binaryType = 'arraybuffer';
     const words = []; let opened = false, closed = false, sendDone = false, gotMeta = false;
     const timer = setInterval(() => { if (sttStop && !closed) { try { ws.close(); } catch {} } }, 1000);
     ws.onopen = async () => {
       opened = true;
+      if (bytes) {
+        const u8 = new Uint8Array(bytes), step = 65536;
+        for (let i = 0; i < u8.length; i += step) {
+          if (ws.readyState !== 1) return;
+          while (ws.bufferedAmount > 1 << 20) await new Promise(r => setTimeout(r, 20));
+          ws.send(u8.slice(i, i + step)); if ((i / step) % 8 === 0) beat();
+        }
+        sendDone = true; ws.send(JSON.stringify({ type: 'CloseStream' })); return;
+      }
       const pcm = new Int16Array(samples.length);
       for (let i = 0; i < samples.length; i++) pcm[i] = Math.max(-1, Math.min(1, samples[i])) * 0x7fff;
       const step = 16000 * 2; // 2 s of audio per message
@@ -2640,6 +2704,7 @@ function deepgramStream(samples, p, key) {
       closed = true; clearInterval(timer); sttPartial.delete(p.i); beat();
       if (sttStop && !sendDone) return reject(new PauseSignal('paused'));
       const why = `${ev.code}${ev.reason ? ' ' + ev.reason : ''}`;
+      if (bytes && ev.code === 1008 && /DATA|decode|format|corrupt/i.test(ev.reason || '')) return reject(Object.assign(new Error('Deepgram could not read the compressed audio'), { dgFormat: true }));
       if (ev.code === 1008 || ev.code === 4001 || ev.code === 4008 || /credential|unauthor|forbidden|insufficient|credit|balance|payment|quota/i.test(ev.reason || ''))
         return reject(new Error(`Deepgram refused the request (${why}). Check your key, and that your free credit isn't used up (console.deepgram.com → Billing). Finished parts are saved.`));
       if (!opened) return reject(Object.assign(new Error(ev.code === 1006 ? 'Deepgram refused the connection. Press Test key next to the Deepgram key to see exactly why. Finished parts are saved.' : `Deepgram closed the connection (${why}).`), { dgRefused: true }));
@@ -2716,11 +2781,28 @@ const wordCount = out => (out || []).reduce((n, w) => n + (w.word ? 1 : String(w
 const suspiciouslyEmpty = (out, seconds) => seconds > 45 && wordCount(out) < seconds * 0.25;
 function loudShare(samples) { let loud = 0, n = 0; for (let i = 0; i + 8000 <= samples.length; i += 8000) { let e = 0; for (let k = i; k < i + 8000; k += 4) e += samples[k] * samples[k]; n++; if (Math.sqrt(e / 2000) > 0.01) loud++; } return n ? loud / n : 0; }
 const shortParts = new Map(); // part number -> seconds, for the chapter check
+let dgPcm = false, dgFastOk = 0, dgFile = null; // compressed-audio fast path state for the current file
 const ENGINES = {
   auto: (samples, p) => autoEngine(samples, p),
-  async deepgram(samples, p) {
+  async deepgram(samples, p, bytes) {
     const key = cleanKey($('sttDeepgramKey').value);
     let best = null;
+    if (bytes && !dgPcm) {
+      // fast path: the original compressed audio. If Deepgram can't read it, decode here and send plain audio instead.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const out = await deepgramStream(null, p, key, bytes);
+          if (!best || wordCount(out) > wordCount(best)) best = out;
+          if (!suspiciouslyEmpty(best, p.end - p.start)) { dgFastOk++; return best; }
+        } catch (e) {
+          if (e instanceof PauseSignal || e.dgRefused || /refused the request/.test(e.message)) throw e;
+          if (e.dgFormat) { if (!dgFastOk) dgPcm = true; break; }
+          await pausableSleep(2 * (attempt + 1));
+        }
+      }
+      if (!dgFastOk) dgPcm = true; // never worked for this file: use plain audio from now on
+    }
+    if (!samples && bytes) samples = await decode16k(bytes.slice(0));
     for (let attempt = 0; ; attempt++) {
       try {
         const out = await deepgramStream(samples, p, key), secs = samples.length / 16000;
@@ -2948,13 +3030,15 @@ $('sttGo').onclick = async () => {
         }
       })();
     }
-    for await (const item of pieceAudio(f, meta, plan, skip)) {
+    if (dgFile !== f) { dgPcm = false; dgFastOk = 0; dgFile = f; }
+    const fast = e === 'deepgram' && !dgPcm && canSendCompressed(meta);
+    for await (const item of (fast ? pieceBytes(f, meta, plan, skip) : pieceAudio(f, meta, plan, skip))) {
       if (sttStop || firstErr) break;
       if (item.skipped) continue;
-      const { p, samples } = item;
+      const { p, samples, bytes } = item;
       cloudCursor = Math.max(cloudCursor, p.i);
       const job = (async () => {
-        const out = samples.length > 1600 ? await ENGINES[e](samples, p) : [];
+        const out = bytes ? (bytes.byteLength > 2000 ? await ENGINES.deepgram(null, p, bytes) : []) : samples.length > 1600 ? await ENGINES[e](samples, p) : [];
         results.set(p.i, out); doneNow++;
         await idb.put(key + p.i, out);
         tick();
@@ -3019,7 +3103,7 @@ let lastSample = null;
 const STAGES = [
   ['stt', 'Transcribe the audio (Deepgram)'],
   ['clean', 'Clean: swears, energy calls, sex scenes'],
-  ['ai', 'AI speaker check and sex-scene double-check (Groq)'],
+  ['ai', 'AI check: speakers, swears, spellcasting, sex scenes (Groq)'],
   ['sample', 'Free Kokoro sample (first 5 chapters)'],
   ['book', 'Free Kokoro audiobook'],
   ['colab', 'Colab file for natural voices']
