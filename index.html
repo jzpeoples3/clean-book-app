@@ -3011,6 +3011,7 @@ $('sttGo').onclick = async () => {
       sttStatus(`Transcribing part ${Math.min(done + 1, plan.length)} of ${plan.length}` + (skip.size ? ` (${skip.size} done earlier)` : '') + (groqFinish ? ` · expected finish ${groqFinish}` : left != null && !rateNote ? ` · about ${fmtTime(left)} left` : '') + (rateNote ? ' · ' + rateNote : ''));
     };
     tick();
+    if (skip.size) autoStep(false).catch(console.error); // carrying on: show the chapters already transcribed straight away
     // decode pieces in order, send up to N at a time
     const inflight = new Set(); let firstErr = null;
     // optional on-device helper: transcribes from the end of the book backwards until it meets the cloud
@@ -3449,7 +3450,8 @@ function liveChapterReady(di) {
 }
 function liveFill() {
   // chapter picker: chapters that have something to read
-  if (!book || !segments.length) { $('liveBox').hidden = true; return; }
+  if (!book || !segments.length) { $('liveBox').hidden = !flow.on; $('liveGo').disabled = true; $('liveCh').innerHTML = ''; $('liveCh').dataset.sig = ''; if (flow.on && !live.on) liveMsg('Ready as soon as the first chapter is transcribed (usually a few minutes).'); return; }
+  $('liveGo').disabled = false; if (!live.on && /^Ready as soon/.test($('liveMsg').textContent)) liveMsg('');
   $('liveBox').hidden = false;
   const want = book.docs.map((d, i) => segments.some(x => x.di === i && x.text !== '* * *') ? `<option value="${i}">${esc(d.title).slice(0, 60)}</option>` : '').join('');
   if ($('liveCh').dataset.sig !== want) {
