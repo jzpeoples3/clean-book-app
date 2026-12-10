@@ -1772,7 +1772,7 @@ async function makeAudiobook(opts = {}) {
           const i = next++;
           if (e === 'kokoro') while (liveNeedsKokoro() && !abStop) await new Promise(r => setTimeout(r, 300)); // Listen now goes first
           try { const t1 = Date.now(); const r = await ttsLine(ch.jobs[i], key, model, format); parts[i] = r.blob; beat();
-            if (!r.cached && e === 'kokoro') { koSpeed.ms += Date.now() - t1; koSpeed.chars += ch.jobs[i].text.length; } r.cached ? cached++ : paid += ch.jobs[i].text.length; }
+            if (!r.cached && e === 'kokoro') { if (koSpeed.first) { koSpeed.ms += Date.now() - t1; koSpeed.chars += ch.jobs[i].text.length; } else koSpeed.first = true; } r.cached ? cached++ : paid += ch.jobs[i].text.length; }
           catch (e) { if (!(e instanceof PauseSignal)) err = err || e; return; }
           done++; prog.value = done;
           const rate = (Date.now() - t0) / 1000 / Math.max(1, done - cached);
@@ -1869,11 +1869,11 @@ function sampleChapters() {
 // chapters that are completely transcribed so far
 function finishedChapterCount() {
   if (!book) return 0;
-  return flow.audio || liveRun ? (($('sttGo').disabled && liveRun) ? book.docs.length - 1 : book.docs.length) : book.docs.length;
+  return sttIncomplete() ? book.docs.length - 1 : book.docs.length;
 }
 function sampleReady() {
   const sc = sampleChapters(); if (!sc.length) return null;
-  const fin = finishedChapterCount(), growing = liveRun && $('sttGo').disabled;
+  const fin = finishedChapterCount(), growing = sttIncomplete();
   // wait for 5 finished chapters, or the end of the book if it has fewer
   if (growing && (sc.length < SAMPLE_CHAPTERS || sc[sc.length - 1] >= fin)) return null;
   if (aiOn() && !$('aiStatus').classList.contains('warn') && sc.some(i => !book.docs[i].ai && (book.docs[i].rawForAi || '').length >= 200)) return null;
@@ -2040,7 +2040,7 @@ async function aiChapter(paras) {
 // Which chapters are finished and should be checked (during a transcription the last one may still be growing)
 function aiFinishedDocs() {
   if (!book) return [];
-  const growing = liveRun && $('sttGo').disabled; // transcription still running
+  const growing = sttIncomplete(); // transcription running or paused: the last chapter may be cut short
   return book.docs.map((d, i) => i).filter(i => !(growing && i === book.docs.length - 1));
 }
 async function aiSchedule() {
@@ -2273,6 +2273,8 @@ function sttEngineUI() {
 $('sttEngine').onchange = sttEngineUI;
 
 let sttLastComplete = false;
+// true while a transcription is running or paused part-way: its last chapter is still incomplete
+const sttIncomplete = () => !!(liveRun && !sttLastComplete);
 let sttStop = false, sttText = '', sttName = 'transcript', audioMeta = null, liveRun = null;
 // Text from the finished pieces at the start of the book (stops at the first piece not done yet).
 function partialText(run) {
@@ -3152,11 +3154,12 @@ function fWatch() {
     const pr = $('sttProg'); const pct = pr.max ? Math.round(pr.value / pr.max * 100) : 0;
     flow.st.stt.text = $('sttStatus').textContent.replace(/^Transcribing part \d+ of \d+ ?·? ?/, '');
   }
-  if (segments.length && flow.st.clean) { if (flow.st.clean.state === 'wait') flow.st.clean.state = 'run'; flow.st.clean.text = cleanSummary(); }
+  if (segments.length && flow.st.clean) { if (flow.st.clean.state === 'wait') flow.st.clean.state = 'run'; flow.st.clean.text = ''; }
   if (flow.st.ai && flow.st.ai.state !== 'skip') {
     const t = $('aiStatus').textContent;
     if (warn('aiStatus')) flow.st.ai = { state: 'warn', text: t };
     else if (aiBusy()) flow.st.ai = { state: 'run', text: t };
+    else if (aiProg.done && flow.audio && flow.st.stt.state !== 'done') flow.st.ai = { state: 'run', text: `Checked ${aiProg.done} chapter(s) so far; each new chapter is checked as soon as it's transcribed.` };
     else if (t) flow.st.ai.text = t;
   }
   if (flow.st.sample && flow.st.sample.state === 'wait' && abBusy && /sample/i.test($('abStatus').textContent)) flow.st.sample = { state: 'run', text: $('abStatus').textContent };
@@ -3175,12 +3178,12 @@ function chapterCheck() {
     d.blocks.forEach((b, bi) => { if (b.heading) return; const w = blockText(b).split(/\s+/).filter(Boolean).length; all += w; if (!isCut(di, bi)) kept += w; });
     let ci = chs.findIndex(c => (c.title || '') === d.title); if (ci < 0 && chs.length === book.docs.length) ci = di;
     const dur = ci >= 0 ? ((chs[ci + 1] ? chs[ci + 1].start : total) || 0) - chs[ci].start : 0;
-    const growing = liveRun && $('sttGo').disabled && di >= book.docs.length - 1;
+    const growing = sttIncomplete() && di >= book.docs.length - 1;
     if (!growing && dur > 60 && all < dur * 0.25) notes.push(`"${d.title}": ${fmtTime(dur)} of audio, but only ${all} word${all === 1 ? '' : 's'} came back from transcription. Press Start to redo it.`);
     else if (all > 100 && kept < all * 0.5) notes.push(`"${d.title}": ${Math.round((1 - kept / all) * 100)}% was cut as a sex scene. If that's wrong, open Advanced → Results and untick it.`);
   });
   // chapters with no words at all don't even get a heading in the transcript
-  if (chs.length && liveRun && !$('sttGo').disabled) chs.forEach((c, ci) => {
+  if (chs.length && liveRun && sttLastComplete) chs.forEach((c, ci) => {
     const dur = ((chs[ci + 1] ? chs[ci + 1].start : total) || 0) - c.start;
     if (dur > 60 && !book.docs.some(d => d.title === (c.title || `Chapter ${ci + 1}`))) notes.push(`"${c.title || 'Chapter ' + (ci + 1)}": ${fmtTime(dur)} of audio, but nothing came back from transcription. Press Start to redo it.`);
   });
@@ -3216,7 +3219,7 @@ async function fVoiceLoop() {
   while (flow.voicing && flow.on) {
     await new Promise(r => setTimeout(r, 3000));
     if (!flow.voicing || !flow.on || flow.paused || abBusy || runBusy || !book || !segments.length) continue;
-    const growing = flow.audio && $('sttGo').disabled;
+    const growing = sttIncomplete();
     const aiWanted = aiOn() && !$('aiStatus').classList.contains('warn');
     const have = new Set(abChapters.map(c => c.di));
     let di = -1;
@@ -3230,7 +3233,7 @@ async function fVoiceLoop() {
     }
     if (di < 0) continue;
     flow.voiceTried.add(di);
-    const wantSample = $('fSample').checked && !lastSample, sc = sampleChapters();
+    const sc = sampleChapters(), wantSample = $('fSample').checked && (!lastSample || (lastSample.n || 1) < Math.min(SAMPLE_CHAPTERS, sc.length));
     if (!$('fBook').checked && !(wantSample && sc.includes(di))) continue; // sample only: just its chapters
     if (wantSample && sc.includes(di) && flow.st.sample.state === 'wait') fSet('sample', 'run', `Voicing chapter ${sc.indexOf(di) + 1} of the ${sc.length}-chapter sample…`);
     else if ($('fBook').checked && flow.st.book && flow.st.book.state === 'wait') fSet('book', 'run', 'Voicing chapters as they finish…');
@@ -3361,7 +3364,8 @@ function fStage(k) {
     if (flow.audio && flow.st.stt.state !== 'done') f = Math.min(f, flow.prog.stt ? flow.prog.stt.f : 0);
     item = aiBusy() ? `chapter ${Math.min(aiProg.done + 1, tot)} of ${tot}` + (aiWaitUntil > now ? ` · waiting for Groq's free limit until ${fmtClock(aiWaitUntil)} (this is normal)` : '') : (aiProg.done ? `${aiProg.done} chapter(s) checked` : '');
   } else if (k === 'book') {
-    const segs = segments.filter(x => x.text !== '* * *'), total = segs.reduce((n, x) => n + x.text.length, 0) || 1;
+    const segs = segments.filter(x => x.text !== '* * *'); let total = segs.reduce((n, x) => n + x.text.length, 0) || 1;
+    if (flow.audio && flow.st.stt && flow.st.stt.state !== 'done') total = Math.max(total, fWords() * 5.8); // the rest of the book isn't transcribed yet
     const have = new Set(abChapters.map(c => c.di));
     let done = segs.filter(x => have.has(x.di)).reduce((n, x) => n + x.text.length, 0);
     const pr = $('abProg'), cur = abBusy && !/sample/i.test($('abStatus').textContent);
@@ -3440,7 +3444,7 @@ const liveAhead = () => live.queue.reduce((n, q) => n + q.secs, 0) + (live.cur &
 const liveNeedsKokoro = () => live.on && liveAhead() < 30; // background voicing waits while the live buffer is low
 function liveChapterReady(di) {
   if (!book || di >= book.docs.length) return false;
-  const growing = liveRun && $('sttGo').disabled && di >= book.docs.length - 1;
+  const growing = sttIncomplete() && di >= book.docs.length - 1;
   return !growing;
 }
 function liveFill() {
@@ -3482,7 +3486,7 @@ async function liveGen(token) {
       const r = await ttsLine(job, '', 'kokoro', 'mp3_24000_64'); beat();
       if (token !== live.token) return;
       const secs = r.blob.size * 8 / 64000;
-      if (!r.cached) { koSpeed.ms += Date.now() - t1; koSpeed.chars += job.text.length; live.under = (Date.now() - t1) / 1000 > secs * 1.05; }
+      if (!r.cached && koSpeed.first) { koSpeed.ms += Date.now() - t1; koSpeed.chars += job.text.length; } if (!r.cached) { koSpeed.first = true; live.under = (Date.now() - t1) / 1000 > secs * 1.05; }
       live.queue.push({ blob: r.blob, url: URL.createObjectURL(r.blob), secs, di, idx, of });
       live.waiting = '';
       if (!live.cur) livePlayNext();
