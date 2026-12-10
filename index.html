@@ -68,7 +68,8 @@
     <div class="grid2">
       <label for="fFile">Your book</label>
       <input type="file" id="fFile" accept=".mp3,.m4b,.m4a,.mp4,.aac,.wav,.ogg,.opus,.flac,.webm,audio/*,.epub,.txt,text/plain,application/epub+zip">
-      <label for="fDg">Deepgram key</label><input type="password" id="fDg" autocomplete="off" placeholder="console.deepgram.com → API Keys (for transcribing audio)">
+      <label for="fDg">Deepgram key</label><div class="row" style="gap:6px;flex-wrap:nowrap"><input type="password" id="fDg" autocomplete="off" placeholder="console.deepgram.com → API Keys (for transcribing audio)" style="flex:1;min-width:0"><button class="secondary" id="fDgTest" style="padding:8px 12px;white-space:nowrap">Test key</button></div>
+      <span></span><div id="fDgMsg" class="hint"></div>
       <label for="fGq">Groq key</label><input type="password" id="fGq" autocomplete="off" placeholder="gsk_… from console.groq.com/keys (for the AI speaker check)">
     </div>
     <div id="fInfo" class="hint" style="margin-top:6px"></div>
@@ -2639,11 +2640,31 @@ function deepgramStream(samples, p, key) {
       const why = `${ev.code}${ev.reason ? ' ' + ev.reason : ''}`;
       if (ev.code === 1008 || ev.code === 4001 || ev.code === 4008 || /credential|unauthor|forbidden|insufficient|credit|balance|payment|quota/i.test(ev.reason || ''))
         return reject(new Error(`Deepgram refused the request (${why}). Check your key, and that your free credit isn't used up (console.deepgram.com → Billing). Finished parts are saved.`));
-      if (!opened) return reject(new Error(ev.code === 1006 ? 'Deepgram refused the connection. Check your key, and your internet connection. Finished parts are saved.' : `Deepgram closed the connection (${why}).`));
+      if (!opened) return reject(Object.assign(new Error(ev.code === 1006 ? 'Deepgram refused the connection. Press Test key next to the Deepgram key to see exactly why. Finished parts are saved.' : `Deepgram closed the connection (${why}).`), { dgRefused: true }));
       if (!sendDone) return reject(new Error(`Deepgram stopped early (${why}).`));
       resolve(words);
     };
   });
+}
+// Check a Deepgram key from the browser: open a real connection, and if that fails, tell a bad key apart from a blocked network
+async function dgTest(key) {
+  key = (key || '').trim();
+  if (!key) return { ok: false, msg: 'Paste your Deepgram key first.' };
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) return { ok: false, msg: 'That looks like the key\'s ID, not the key itself. In console.deepgram.com → API Keys, press Create a New API Key and copy the long secret it shows once (it is only shown at that moment).' };
+  if (/\s/.test(key) || key.length < 30) return { ok: false, msg: `That key looks incomplete (${key.length} characters). Copy the whole secret shown when you create a key at console.deepgram.com → API Keys.` };
+  const opened = await new Promise(res => {
+    let ws, done = false; const fin = v => { if (!done) { done = true; try { ws.close(); } catch {} res(v); } };
+    try { ws = new WebSocket('wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1', ['token', key]); } catch (e) { return res(false); }
+    ws.onopen = () => { try { ws.send(JSON.stringify({ type: 'CloseStream' })); } catch {} fin(true); };
+    ws.onclose = () => fin(false); ws.onerror = () => {};
+    setTimeout(() => fin(false), 12000);
+  });
+  if (opened) return { ok: true, msg: '✅ Deepgram accepted this key. Press Start.' };
+  // is Deepgram reachable at all? (an opaque request works even without CORS)
+  let reachable = true;
+  try { await fetch('https://api.deepgram.com/v1/projects', { mode: 'no-cors', cache: 'no-store' }); } catch { reachable = false; }
+  if (!reachable) return { ok: false, msg: 'This browser can\'t reach Deepgram at all. An ad blocker or privacy extension, a VPN, or a work or school network is probably blocking api.deepgram.com. Turn those off for this page (or try another network or Chrome on your phone), then test again.' };
+  return { ok: false, msg: 'Deepgram is reachable but refused this key. Usually the key was copied wrong or deleted, or the free credit ran out. Make a new key: console.deepgram.com → API Keys → Create a New API Key (role Member, no expiry), copy the long secret it shows, paste it here, and test again. You can check credit under Billing.' };
 }
 // Automatic: send each part to whichever service is free right now
 const autoSlots = { deepgram: 0, groq: 0 }, autoDead = new Set();
@@ -3035,6 +3056,11 @@ function flowOnSample() {
   if (flow.on) fSave(lastSample.blob, book.name + ' (Kokoro sample).mp3', 'Kokoro sample (MP3)');
   $('abSec').hidden = false;
 }
+$('fDgTest').onclick = async () => {
+  $('fDgTest').disabled = true; $('fDgMsg').className = 'hint'; $('fDgMsg').textContent = 'Testing…';
+  const r = await dgTest($('fDg').value);
+  $('fDgMsg').textContent = r.msg; $('fDgMsg').className = 'hint' + (r.ok ? '' : ' warn'); $('fDgTest').disabled = false;
+};
 $('fPause').onclick = () => {
   flow.paused = true;
   if ($('sttGo').disabled) $('sttStop').onclick();
@@ -3074,6 +3100,12 @@ $('fStart').onclick = async () => {
   if (!f) return ($('fMsg').textContent = 'Choose your audiobook or ebook first.');
   flow.audio = AUDIO_RE.test(f.name) || /^audio\//.test(f.type);
   if (flow.audio && !$('fDg').value.trim()) return ($('fMsg').textContent = 'Paste your Deepgram key first (it has $200 of free credit, no card needed).');
+  if (flow.audio) {
+    $('fMsg').textContent = 'Checking your Deepgram key…'; $('fStart').disabled = true;
+    const t = await dgTest($('fDg').value); $('fStart').disabled = false;
+    $('fDgMsg').textContent = t.ok ? '' : t.msg; $('fDgMsg').className = 'hint warn';
+    if (!t.ok) return ($('fMsg').textContent = 'Deepgram key problem: see the note under the key.');
+  }
   // settings for the one-step run
   $('sttEngine').value = 'deepgram'; sttEngineUI();
   $('sttAuto').checked = true; $('sttAutoSave').checked = false; $('abAuto').checked = false;
