@@ -2647,24 +2647,42 @@ function deepgramStream(samples, p, key) {
   });
 }
 // Check a Deepgram key from the browser: open a real connection, and if that fails, tell a bad key apart from a blocked network
-async function dgTest(key) {
-  key = (key || '').trim();
-  if (!key) return { ok: false, msg: 'Paste your Deepgram key first.' };
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) return { ok: false, msg: 'That looks like the key\'s ID, not the key itself. In console.deepgram.com → API Keys, press Create a New API Key and copy the long secret it shows once (it is only shown at that moment).' };
-  if (/\s/.test(key) || key.length < 30) return { ok: false, msg: `That key looks incomplete (${key.length} characters). Copy the whole secret shown when you create a key at console.deepgram.com → API Keys.` };
-  const opened = await new Promise(res => {
-    let ws, done = false; const fin = v => { if (!done) { done = true; try { ws.close(); } catch {} res(v); } };
-    try { ws = new WebSocket('wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1', ['token', key]); } catch (e) { return res(false); }
-    ws.onopen = () => { try { ws.send(JSON.stringify({ type: 'CloseStream' })); } catch {} fin(true); };
-    ws.onclose = () => fin(false); ws.onerror = () => {};
-    setTimeout(() => fin(false), 12000);
+const cleanKey = k => (k || '').replace(/[\s​-‏⁠﻿"'`]/g, '');
+// open a WebSocket and report how it ended
+function wsProbe(url, protocols, ms = 10000) {
+  return new Promise(res => {
+    const t0 = Date.now(); let ws, done = false, errored = false;
+    const fin = v => { if (!done) { done = true; try { ws.close(); } catch {} res({ ...v, ms: Date.now() - t0 }); } };
+    try { ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url); } catch (e) { return res({ ok: false, threw: e.name + ': ' + e.message, ms: 0 }); }
+    ws.onopen = () => { try { ws.send(JSON.stringify({ type: 'CloseStream' })); } catch {} fin({ ok: true }); };
+    ws.onerror = () => { errored = true; };
+    ws.onclose = e => fin({ ok: false, code: e.code, reason: e.reason || '', errored });
+    setTimeout(() => fin({ ok: false, code: 'timeout' }), ms);
   });
-  if (opened) return { ok: true, msg: '✅ Deepgram accepted this key. Press Start.' };
-  // is Deepgram reachable at all? (an opaque request works even without CORS)
-  let reachable = true;
-  try { await fetch('https://api.deepgram.com/v1/projects', { mode: 'no-cors', cache: 'no-store' }); } catch { reachable = false; }
-  if (!reachable) return { ok: false, msg: 'This browser can\'t reach Deepgram at all. An ad blocker or privacy extension, a VPN, or a work or school network is probably blocking api.deepgram.com. Turn those off for this page (or try another network or Chrome on your phone), then test again.' };
-  return { ok: false, msg: 'Deepgram is reachable but refused this key. Usually the key was copied wrong or deleted, or the free credit ran out. Make a new key: console.deepgram.com → API Keys → Create a New API Key (role Member, no expiry), copy the long secret it shows, paste it here, and test again. You can check credit under Billing.' };
+}
+// Check a Deepgram key from this browser, step by step, so a bad key, a blocked connection and an app problem can be told apart
+async function dgTest(raw) {
+  const key = cleanKey(raw), det = [];
+  if (!key) return { ok: false, msg: 'Paste your Deepgram key first.' };
+  if (key !== (raw || '').trim()) det.push(`removed ${(raw || '').trim().length - key.length} hidden or stray character(s) from the pasted key`);
+  det.push(`key: ${key.length} characters, starts "${key.slice(0, 4)}", ends "${key.slice(-4)}"`);
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)) return { ok: false, msg: 'That looks like the key\'s ID, not the key itself. In console.deepgram.com → API Keys, press Create a New API Key and copy the long secret it shows once.', det };
+  const a = await wsProbe('wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1', ['token', key]);
+  det.push(`Deepgram live connection: ${a.ok ? 'opened' : a.threw ? 'could not start (' + a.threw + ')' : `closed, code ${a.code}${a.reason ? ' "' + a.reason + '"' : ''} after ${a.ms} ms`}`);
+  if (a.ok) return { ok: true, msg: '✅ Deepgram accepted this key from this browser. Press Start.', det };
+  if (a.threw) return { ok: false, msg: 'This key has characters a browser can\'t send. Copy it again from Deepgram (only the key, nothing around it).', det };
+  // 1) can this browser open any secure WebSocket at all?
+  const e = await wsProbe('wss://echo.websocket.org/', null, 8000);
+  det.push(`test connection to a public echo server: ${e.ok ? 'opened' : 'failed (code ' + e.code + ')'}`);
+  // 2) ask Deepgram directly whether the key is valid (works only if Deepgram allows this kind of request from web pages)
+  let status = null;
+  try { const r = await fetch('https://api.deepgram.com/v1/projects', { headers: { Authorization: 'Token ' + key }, cache: 'no-store' }); status = r.status; } catch {}
+  det.push(`direct key check: ${status ? 'HTTP ' + status : 'not allowed from a web page (normal)'}`);
+  if (status === 401 || status === 403) return { ok: false, msg: `Deepgram says this key is not valid (HTTP ${status}). Make a new key at console.deepgram.com → API Keys → Create a New API Key, copy the long secret, and paste it here.`, det };
+  if (status === 402) return { ok: false, msg: 'Deepgram says the account is out of credit. Check console.deepgram.com → Billing.', det };
+  if (!e.ok) return { ok: false, msg: 'This computer is blocking live (WebSocket) connections, not just Deepgram. That\'s why it works on your phone. Usual causes: antivirus "web shield" or "HTTPS scanning" (Avast, AVG, Norton, Kaspersky, Bitdefender, McAfee), a VPN, a work or school network, or a browser extension. Turn off the antivirus web/HTTPS scanning (or add jzpeoples3.github.io and api.deepgram.com as exceptions), or try an Incognito window, then test again. You can also just run it on your phone.', det };
+  if (status === 200) return { ok: false, msg: 'The key is valid, but something on this computer is blocking the live connection to Deepgram (an antivirus web shield, firewall, VPN or extension that filters api.deepgram.com). Try an Incognito window or turn those off, then test again. It works on your phone because the phone doesn\'t have that filter.', det };
+  return { ok: false, msg: 'Deepgram refused the live connection from this computer. If the same key works on your phone, the key is fine and something on this computer is in the way: try an Incognito window (turns extensions off), and turn off antivirus web/HTTPS scanning or VPN for a moment. If it fails on the phone too, make a new key.', det };
 }
 // Automatic: send each part to whichever service is free right now
 const autoSlots = { deepgram: 0, groq: 0 }, autoDead = new Set();
@@ -2693,7 +2711,7 @@ async function autoEngine(samples, p) {
 const ENGINES = {
   auto: (samples, p) => autoEngine(samples, p),
   async deepgram(samples, p) {
-    const key = $('sttDeepgramKey').value.trim();
+    const key = cleanKey($('sttDeepgramKey').value);
     for (let attempt = 0; ; attempt++) {
       try { return await deepgramStream(samples, p, key); }
       catch (e) {
@@ -3005,7 +3023,7 @@ function fSave(blob, name, label) { save(blob, name); fAddFile(label, () => save
 // keys typed in the flow panel are the same keys the detailed steps use (and are remembered the same way)
 for (const [a, b] of [['fDg', 'sttDeepgramKey'], ['fGq', 'sttGroqKey']]) {
   $(a).value = $(b).value;
-  $(a).addEventListener('input', () => { $(b).value = $(a).value.trim(); $(b).dispatchEvent(new Event('input')); });
+  $(a).addEventListener('input', () => { $(b).value = a === 'fDg' ? cleanKey($(a).value) : $(a).value.trim(); $(b).dispatchEvent(new Event('input')); });
   $(b).addEventListener('input', () => { if ($(a).value.trim() !== $(b).value) $(a).value = $(b).value; });
 }
 $('fFile').onchange = async () => {
@@ -3059,7 +3077,9 @@ function flowOnSample() {
 $('fDgTest').onclick = async () => {
   $('fDgTest').disabled = true; $('fDgMsg').className = 'hint'; $('fDgMsg').textContent = 'Testing…';
   const r = await dgTest($('fDg').value);
-  $('fDgMsg').textContent = r.msg; $('fDgMsg').className = 'hint' + (r.ok ? '' : ' warn'); $('fDgTest').disabled = false;
+  const k = cleanKey($('fDg').value); if (k !== $('fDg').value) { $('fDg').value = k; $('fDg').dispatchEvent(new Event('input')); }
+  $('fDgMsg').innerHTML = `<div>${esc(r.msg)}</div><details style="margin-top:4px"><summary>Details (send me a screenshot of these if it still fails)</summary><ul>${(r.det || []).map(x => `<li>${esc(x)}</li>`).join('')}<li>browser: ${esc(navigator.userAgent.replace(/^Mozilla\/5\.0 /, '').slice(0, 120))}</li></ul></details>`;
+  $('fDgMsg').className = 'hint' + (r.ok ? '' : ' warn'); $('fDgTest').disabled = false;
 };
 $('fPause').onclick = () => {
   flow.paused = true;
@@ -3100,10 +3120,11 @@ $('fStart').onclick = async () => {
   if (!f) return ($('fMsg').textContent = 'Choose your audiobook or ebook first.');
   flow.audio = AUDIO_RE.test(f.name) || /^audio\//.test(f.type);
   if (flow.audio && !$('fDg').value.trim()) return ($('fMsg').textContent = 'Paste your Deepgram key first (it has $200 of free credit, no card needed).');
+  $('sttDeepgramKey').value = cleanKey($('fDg').value); $('sttGroqKey').value = $('fGq').value.trim();
   if (flow.audio) {
     $('fMsg').textContent = 'Checking your Deepgram key…'; $('fStart').disabled = true;
     const t = await dgTest($('fDg').value); $('fStart').disabled = false;
-    $('fDgMsg').textContent = t.ok ? '' : t.msg; $('fDgMsg').className = 'hint warn';
+    $('fDgMsg').textContent = t.ok ? '' : t.msg + ' (Press Test key for details.)'; $('fDgMsg').className = 'hint warn';
     if (!t.ok) return ($('fMsg').textContent = 'Deepgram key problem: see the note under the key.');
   }
   // settings for the one-step run
