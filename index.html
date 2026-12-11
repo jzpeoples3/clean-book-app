@@ -3156,8 +3156,9 @@ async function origMake(onProg, until = Infinity) {
     const all = new Float32Array(hold.length + arr.length); all.set(hold); all.set(arr, hold.length);
     const keep = Math.min(ORIG_FADE, all.length); send(all.subarray(0, all.length - keep)); hold = all.slice(all.length - keep);
   };
+  let doneSec = 0; const outNow = () => doneSec + (csamples + hold.length) / ORIG_SR;
   const startCh = i => { ci = i; cw = workers[i % W]; csamples = 0; hold = new Float32Array(0); cw.postMessage({ type: 'start', sr: ORIG_SR, kbps: ORIG_KBPS }); };
-  const endCh = () => { send(hold); hold = new Float32Array(0); const id = ci, p = new Promise((res, rej) => done.set(id, { res, rej })); cw.postMessage({ type: 'end', id }); results.push({ title: chs[id].title, p, seconds: csamples / ORIG_SR }); };
+  const endCh = () => { send(hold); hold = new Float32Array(0); const id = ci, p = new Promise((res, rej) => done.set(id, { res, rej })); cw.postMessage({ type: 'end', id }); results.push({ title: chs[id].title, p, seconds: csamples / ORIG_SR }); doneSec += csamples / ORIG_SR; };
   let room = null;
   const silence = sec => { // room tone, looped with soft overlaps
     const n = Math.round(sec * ORIG_SR), out = new Float32Array(n); if (!room) return out;
@@ -3185,6 +3186,7 @@ async function origMake(onProg, until = Infinity) {
         const e = edits[ei], nextCh = ci + 1 < chs.length ? chs[ci + 1].start : Infinity;
         if (pos >= nextCh - 1e-6) { endCh(); startCh(ci + 1); continue; }
         if (e && pos >= e.t0 - 1e-6) {
+          e.outT = outNow(); e.chTitle = chs[ci].title;
           if (e.kind === 'splice') {
             const orig = s.subarray(at(e.t0), at(e.t1)), level = rms(orig);
             e.clips.forEach((c, i) => { let a = clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.6, Math.min(1.6, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.04), true); append(a, true); });
@@ -3193,6 +3195,7 @@ async function origMake(onProg, until = Infinity) {
               if (!origMatch.voice) await origPickVoice(s.subarray(at(e.t0 - 20), at(e.t0 + 20)).length > ORIG_SR * 5 ? s.subarray(at(e.t0 - 20), at(e.t0 + 20)) : s);
               const local = origF0(s.subarray(at(e.t0 - 1.5), at(e.t1 + 1.5))), level = rms(s.subarray(at(e.t0 - 0.6), at(e.t1 + 0.6)));
               append(await origMatched(e.to, local, level * 1.1), true); stats.matched = (stats.matched || 0) + 1;
+              e.how = 'matched';
             } catch (err) { console.warn('matched voice failed', err); append(silence(e.gap), true); }
           } else if (e.kind === 'mute') append(silence(e.t1 - e.t0), true);
           else append(silence(e.gap), true);
@@ -3210,11 +3213,18 @@ async function origMake(onProg, until = Infinity) {
     return { chapters: out, stats, edits };
   } finally { workers.forEach(w => w.terminate()); URL.revokeObjectURL(src); }
 }
-function origPreview(blob) {
+function origPreview(blob, edits, label) {
   let a = document.getElementById('origAudio');
-  if (!a) { const d = document.createElement('div'); d.className = 'note'; d.innerHTML = '<b>Original reader, cleaned: sample</b><br><audio id="origAudio" controls preload="metadata" style="width:100%"></audio>'; $('fFiles').parentNode.insertBefore(d, $('fFiles')); a = document.getElementById('origAudio'); }
-  a.src = URL.createObjectURL(blob);
+  if (!a) { const d = document.createElement('div'); d.className = 'note'; d.innerHTML = '<b id="origLabel"></b><br><audio id="origAudio" controls preload="metadata" style="width:100%"></audio><details open style="margin-top:6px"><summary>Jump to each change</summary><div id="origJumps" class="scroll" style="max-height:260px"></div></details>'; $('fFiles').parentNode.insertBefore(d, $('fFiles')); a = document.getElementById('origAudio'); }
+  $('origLabel').textContent = label || 'Original reader, cleaned';
+  if (a.dataset.url) URL.revokeObjectURL(a.dataset.url);
+  a.dataset.url = a.src = URL.createObjectURL(blob);
+  const list = (edits || []).filter(e => e.outT != null);
+  const what = e => e.kind === 'splice' ? `“${e.from}” → “${e.to}” (reader's own voice)` : e.how === 'matched' ? `“${e.from}” → “${e.to}” (closest free voice)` : e.gap >= 0.5 ? 'Passage cut' : `“${e.from}” taken out`;
+  $('origJumps').innerHTML = list.length ? list.map((e, i) => `<div class="row" style="gap:8px;margin:2px 0"><button class="secondary" data-jump="${i}" style="padding:2px 10px">▶ ${fmtClock2(e.outT)}</button><span class="hint">${esc(e.chTitle || '')} · ${esc(what(e))}</span></div>`).join('') : '<p class="hint">No changes in this part.</p>';
+  $('origJumps').querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { a.currentTime = Math.max(0, list[+b.dataset.jump].outT - 3); a.play(); });
 }
+const fmtClock2 = t => { t = Math.max(0, Math.floor(t)); const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s2 = t % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s2).padStart(2, '0'); };
 // ---- matched stock voice for words the reader never says (a different, free Kokoro voice, pitch-nudged to fit) ----
 function origF0(s) {
   const N = Math.round(ORIG_SR * 0.04), lo = Math.round(ORIG_SR / 400), hi = Math.round(ORIG_SR / 75), f0s = [];
@@ -3761,10 +3771,11 @@ $('fStart').onclick = async () => {
         if (!origSampleDone && (audioMeta.duration || 0) > cut + 600) {
           const sm = await origRun(cut); origSampleDone = true;
           fSave(sm.file, sm.name, 'Original reader, cleaned: sample (MP3)');
-          origPreview(sm.file);
+          origPreview(sm.file, origResult.edits, 'Original reader, cleaned: sample (first chapters)');
           fSet('orig', 'run', 'Sample ready below. Now making the whole book…');
         }
         const r = await origRun(); fSave(r.file, r.name, 'Original reader, cleaned (MP3)'); fSet('orig', 'done', r.summary);
+        origPreview(r.file, origResult.edits, 'Original reader, cleaned: whole book');
       }
       catch (e) { if (e instanceof PauseSignal) { fSet('orig', 'wait', 'Paused. Press Start to make it again.'); return; } console.error(e); fSet('orig', 'warn', e.message || String(e)); }
     }
