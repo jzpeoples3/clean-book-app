@@ -2970,7 +2970,7 @@ function origRoomTone(s) {
 }
 const origNorm = s => (s || '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9']/g, '').replace(/^'+|'+$/g, '');
 const ORIG_TAG = /^[\[(][^\])]{1,30}[\])]$/;
-let origBusy = false, origProg = { f: 0, item: '' }, origResult = null, origStop = false;
+let origSampleDone = false, origBusy = false, origProg = { f: 0, item: '' }, origResult = null, origStop = false;
 // the transcript text -> word pieces mapping that this book was built from
 function origMapping() {
   if (!book || book.kind !== 'text') return null;
@@ -3115,11 +3115,12 @@ self.onmessage = e => { const m = e.data;
   if (m.type === 'data') { const s = m.pcm; for (let i = 0; i < s.length; i += 1152) { const b = enc.encodeBuffer(s.subarray(i, i + 1152)); if (b.length) parts.push(b); } postMessage({ type: 'ack' }); return; }
   if (m.type === 'end') { const fl = enc.flush(); if (fl.length) parts.push(fl); const n = parts.reduce((a, b) => a + b.length, 0), out = new Uint8Array(n); let o = 0; for (const b of parts) { out.set(b, o); o += b.length; } parts = []; postMessage({ type: 'done', id: m.id, mp3: out }, [out.buffer]); }
 };`;
-async function origMake(onProg) {
+async function origMake(onProg, until = Infinity) {
   const meta = audioMeta, f = meta && meta.file;
   if (!f) throw new Error('Choose the audiobook file first.');
   const plan = origPlan(); if (plan.error) throw new Error(plan.error);
-  const { edits, stats } = plan, dur = meta.duration || 0;
+  const full = meta.duration || 0, dur = Math.min(full, until);
+  const edits = plan.edits.filter(e => e.t0 < dur), stats = plan.stats;
   // the reader's own words, taken from wherever they say them
   const clipList = []; for (const e of edits) if (e.kind === 'splice') for (const c of e.clips) clipList.push(c);
   const clips = new Map(), ck = c => c[0].toFixed(3) + '|' + c[1].toFixed(3);
@@ -3134,7 +3135,7 @@ async function origMake(onProg) {
     }
   }
   // chapters of the new file
-  let chs = (meta.chapters || []).filter(c => c.start < dur - 1).map((c, i) => ({ start: i ? c.start : 0, title: c.title || `Chapter ${i + 1}` }));
+  let chs = (meta.chapters || []).filter(c => c.start < Math.min(dur, full - 1) - 1).map((c, i) => ({ start: i ? c.start : 0, title: c.title || `Chapter ${i + 1}` }));
   if (!chs.length) { chs = []; for (let t = 0, i = 1; t < Math.max(dur, 1); t += 1800, i++) chs.push({ start: t, title: `Part ${i}` }); }
   // encoders
   const W = Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
@@ -3167,7 +3168,9 @@ async function origMake(onProg) {
   startCh(0);
   let pos = 0, ei = 0; const base = meta.kind === 'mp4' ? 0.02 : 0.15;
   try {
-    for await (const { t0, s } of origChunks(f, meta)) {
+    for await (const { t0, s: s0 } of origChunks(f, meta)) {
+      if (t0 >= dur) break;
+      const s = t0 + s0.length / ORIG_SR > dur ? s0.subarray(0, Math.max(0, Math.round((dur - t0) * ORIG_SR))) : s0;
       const ct1 = t0 + s.length / ORIG_SR, at = t => Math.max(0, Math.min(s.length, Math.round((t - t0) * ORIG_SR)));
       room = origRoomTone(s) || room;
       for (let j = ei; j < edits.length && edits[j].t0 < ct1; j++) {
@@ -3199,12 +3202,17 @@ async function origMake(onProg) {
     return { chapters: out, stats, edits };
   } finally { workers.forEach(w => w.terminate()); URL.revokeObjectURL(src); }
 }
+function origPreview(blob) {
+  let a = document.getElementById('origAudio');
+  if (!a) { const d = document.createElement('div'); d.className = 'note'; d.innerHTML = '<b>Original reader, cleaned: sample</b><br><audio id="origAudio" controls preload="metadata" style="width:100%"></audio>'; $('fFiles').parentNode.insertBefore(d, $('fFiles')); a = document.getElementById('origAudio'); }
+  a.src = URL.createObjectURL(blob);
+}
 function origSummary(st) { return `${st.spliced} word(s) swapped in the reader's own voice · ${st.muted} taken out (the reader never says the new word) · ${st.cut} removed · ${st.passages} passage(s) cut (${fmtTime(st.cutSec)})`; }
-async function origRun() {
-  if (origBusy) return; origBusy = true; origStop = false; origProg = { f: 0, item: 'Starting…' };
+async function origRun(sampleSec) {
+  if (origBusy) return; origBusy = true; origStop = false; origProg = { f: 0, item: sampleSec ? 'Making a short sample first…' : 'Starting…' };
   try {
-    const r = await origMake((f, item) => { origProg = { f, item }; beat(); if (flow.on) fRender(); });
-    origResult = r; const name = book.name + ' (clean, original reader)';
+    const r = await origMake((f, item) => { origProg = { f, item: (sampleSec ? 'Sample: ' : '') + item }; beat(); if (flow.on) fRender(); }, sampleSec || Infinity);
+    origResult = r; const name = book.name + (sampleSec ? ' (clean, original reader, sample)' : ' (clean, original reader)');
     const file = new Blob([id3Chapters(book.name + ' (clean)', r.chapters), ...r.chapters.map(c => c.blob)], { type: 'audio/mpeg' });
     return { file, name: name + '.mp3', summary: origSummary(r.stats) };
   } finally { origBusy = false; }
@@ -3691,7 +3699,17 @@ $('fStart').onclick = async () => {
     // 5b. the original narration, edited: same reader, words swapped from their own recording, scenes cut
     if (flow.audio && $('fOrig').checked && flow.st.orig && flow.st.orig.state !== 'done') {
       fSet('orig', 'run', 'Editing the original recording…');
-      try { const r = await origRun(); fSave(r.file, r.name, 'Original reader, cleaned (MP3)'); fSet('orig', 'done', r.summary); }
+      try {
+        // a quick sample first (about the first three chapters, at most 40 minutes), so you can hear it within minutes
+        const chs = (audioMeta.chapters || []).filter(c => c.start > 1), cut = Math.min(2400, chs.length >= 3 ? chs[2].start : 1200);
+        if (!origSampleDone && (audioMeta.duration || 0) > cut + 600) {
+          const sm = await origRun(cut); origSampleDone = true;
+          fSave(sm.file, sm.name, 'Original reader, cleaned: sample (MP3)');
+          origPreview(sm.file);
+          fSet('orig', 'run', 'Sample ready below. Now making the whole book…');
+        }
+        const r = await origRun(); fSave(r.file, r.name, 'Original reader, cleaned (MP3)'); fSet('orig', 'done', r.summary);
+      }
       catch (e) { if (e instanceof PauseSignal) { fSet('orig', 'wait', 'Paused. Press Start to make it again.'); return; } console.error(e); fSet('orig', 'warn', e.message || String(e)); }
     }
     // 6. the whole free audiobook
