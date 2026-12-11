@@ -2938,6 +2938,27 @@ async function localPipe() {
 }
 
 // ---------- timed text -> paragraphs, with chapter headings ----------
+// A plain EPUB of the cleaned text (chapters, dialogue in quotes), for reading apps such as ElevenReader
+async function textToEpub(title) {
+  const x = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const zip = new JSZip(), id = 'clean-' + Date.now();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file('META-INF/container.xml', '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>');
+  const chs = [];
+  book.docs.forEach((d, di) => {
+    const paras = []; let title2 = d.title || `Chapter ${di + 1}`;
+    d.blocks.forEach((b, bi) => {
+      if (isCut(di, bi)) { if ($('sceneBreak').checked && isCutStart(di, bi)) paras.push('<p style="text-align:center">* * *</p>'); return; }
+      if (b.heading) { title2 = b.text; return; }
+      const t = (b.text || '').trim(); if (t) paras.push('<p>' + x(t) + '</p>');
+    });
+    if (paras.length) chs.push({ title: title2, body: paras.join('\n') });
+  });
+  chs.forEach((c, i) => zip.file(`OEBPS/ch${i + 1}.xhtml`, `<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>${x(c.title)}</title></head><body><h1>${x(c.title)}</h1>\n${c.body}</body></html>`));
+  zip.file('OEBPS/nav.xhtml', `<?xml version="1.0" encoding="utf-8"?><!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><h1>Contents</h1><ol>${chs.map((c, i) => `<li><a href="ch${i + 1}.xhtml">${x(c.title)}</a></li>`).join('')}</ol></nav></body></html>`);
+  zip.file('OEBPS/content.opf', `<?xml version="1.0" encoding="utf-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bid">${id}</dc:identifier><dc:title>${x(title)}</dc:title><dc:language>en</dc:language><meta property="dcterms:modified">${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}</meta></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>${chs.map((c, i) => `<item id="c${i + 1}" href="ch${i + 1}.xhtml" media-type="application/xhtml+xml"/>`).join('')}</manifest><spine>${chs.map((c, i) => `<itemref idref="c${i + 1}"/>`).join('')}</spine></package>`);
+  return zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip' });
+}
 const PT_CACHE = new Map(); // transcript text -> { timed pieces, which pieces make each paragraph } (for editing the original audio)
 function piecesToText(pieces, chapters, stripTags) {
   const paras = [], map = []; let cur = '', lastEnd = null, sentences = 0, ci = 0, i0 = -1, idx = -1;
@@ -3816,6 +3837,7 @@ $('fStart').onclick = async () => {
       const out = [];
       book.docs.forEach((d, di) => d.blocks.forEach((b, i) => { if (!isCut(di, i)) out.push(b.heading ? '## ' + b.text : b.text); else if ($('sceneBreak').checked && isCutStart(di, i)) out.push('* * *'); }));
       fSave(new Blob([out.join('\n\n') + '\n'], { type: 'text/plain;charset=utf-8' }), name + ' (clean).txt', 'Cleaned book (TXT)');
+      try { await new Promise(r => setTimeout(r, 600)); fSave(await textToEpub(name), name + ' (clean).epub', 'Cleaned book for ElevenReader (EPUB)'); } catch (e) { console.error('EPUB', e); }
     } else fAddFile('Cleaned book (EPUB)', () => $('download').onclick());
     await new Promise(r => setTimeout(r, 600));
     fAddFile('Voice-tagged script', () => $('dlScript').onclick()); $('dlScript').onclick();
