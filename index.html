@@ -773,8 +773,29 @@ bloody => blasted
 crap => crud`;
 
 const DEFAULT_MAGIC = `spellcasting => energy calling
-spellcasters => energy callers
-spellcaster => energy caller
+spellcasters => energy callers || surge callers || callers
+spellcaster => energy caller || surge caller || caller
+wizards => surge callers || energy callers || callers
+wizard => surge caller || energy caller || caller
+witches => surge callers || energy callers || callers
+witch => surge caller || energy caller || caller
+warlocks => surge callers || energy callers || callers
+warlock => surge caller || energy caller || caller
+sorcerers => surge callers || energy callers || callers
+sorcerer => surge caller || energy caller || caller
+sorceresses => surge callers || energy callers || callers
+sorceress => surge caller || energy caller || caller
+mages => surge callers || energy callers || callers
+mage => surge caller || energy caller || caller
+magicians => surge callers || energy callers || callers
+magician => surge caller || energy caller || caller
+enchanters => surge callers || energy callers || callers
+enchanter => surge caller || energy caller || caller
+enchantresses => surge callers || energy callers || callers
+enchantress => surge caller || energy caller || caller
+wizardry => surge calling || energy calling
+witchcraft => surge calling || energy calling
+sorcery => surge calling || energy calling
 spellcraft => energy calling
 spellbooks => books of energy calls
 spellbook => book of energy calls
@@ -854,6 +875,8 @@ function patternToRe(pat) {
   }
   return out;
 }
+const SWAP_ALTS = new Map();
+function swapKey(s) { return (s || '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9' ]/g, '').replace(/\s+/g, ' ').trim(); }
 function parseSwaps(text) {
   const rules = [];
   for (const raw of text.split('\n')) {
@@ -861,7 +884,9 @@ function parseSwaps(text) {
     if (!line || line.startsWith('#')) continue;
     const i = line.indexOf('=>');
     if (i < 0) continue;
-    const from = line.slice(0, i).trim(), to = line.slice(i + 2).trim();
+    const from = line.slice(0, i).trim(), alts = line.slice(i + 2).split('||').map(x => x.trim()), to = alts[0];
+    // "a => b || c || d": the text gets b; the original-reader audio may use c or d if the reader never says b
+    if (alts.length > 1 && !/\$\d/.test(to)) SWAP_ALTS.set(swapKey(to), alts.map(x => x.split(/\s+/).map(swapKey).filter(Boolean)));
     if (from) rules.push({ from, to, len: from.replace(/\[[^\]]*\]/g, 'xxx').length });
   }
   rules.sort((a, b) => b.len - a.len); // "what the hell" before "hell"
@@ -2013,7 +2038,7 @@ Rules:
 - Include every character who speaks in "cast", with their gender from pronouns and context.
 - "edits" cleans the book for a family-friendly reader. Copy "from" exactly from the paragraph (a short phrase, at most 12 words), and give the "to" that replaces it:
   * swear: every curse word, profanity, slur or crude word, including variants, spellings and bleeped forms (f***, sh*t, effing, damn, hell as a curse, bastard, bitch, ass, crap, piss, bloody, goddamn, "Jesus Christ"/"oh my God" used as a curse). Replace with a mild word that fits: friggin, dang, darn, heck, crud, jerk, butt, gosh, shoot, oh my gosh.
-  * magic: every reference to spellcasting or magic: spell(s), casting, cast a spell, magic, magical, mana, incantation, cantrip, sorcery, enchant, hex, curse (as magic), witchcraft, wizardry. Rewrite it as an energy call with correct grammar, e.g. "cast a spell" -> "made an energy call", "a fireball spell" -> "a fireball energy call", "her magic" -> "her energy", "mana" -> "energy", "spellcaster" -> "energy caller", "magical" -> "energy-charged". Keep ability names and the rest of the sentence unchanged.
+  * magic: every reference to spellcasting or magic: spell(s), casting, cast a spell, magic, magical, mana, incantation, cantrip, sorcery, enchant, hex, curse (as magic), witchcraft, wizardry. Rewrite it as an energy call with correct grammar, e.g. "cast a spell" -> "made an energy call", "wizard"/"witch"/"mage"/"sorcerer"/"warlock" -> "surge caller", "a fireball spell" -> "a fireball energy call", "her magic" -> "her energy", "mana" -> "energy", "spellcaster" -> "energy caller", "magical" -> "energy-charged". Keep ability names and the rest of the sentence unchanged.
   * Do not change anything else. Use [] when nothing needs changing.
 - "explicit" lists paragraphs that describe sex acts, sexual touching (for example grabbing or fondling a breast), sexual nudity, arousal, or crude sexual comments. Do NOT list violence, gore, injuries, monsters biting or eating someone, armor (a breastplate), clothing, a simple kiss or hug, or romance without sexual detail. Use [] when there is none.`;
 }
@@ -2926,7 +2951,23 @@ function piecesToText(pieces, chapters, stripTags) {
 // Every word has a timestamp from the transcript. Each paragraph's original words are compared with its cleaned
 // text. A changed word is replaced with the same reader saying the new word somewhere else in the book; if the reader
 // never says it, the word is muted. Cut passages (sex scenes) are removed. No new speech is generated.
-const ORIG_SR = 32000, ORIG_KBPS = 64, ORIG_FADE = Math.round(ORIG_SR * 0.008);
+const ORIG_SR = 32000, ORIG_KBPS = 64, ORIG_FADE = Math.round(ORIG_SR * 0.02), ORIG_MARGIN = 0.1;
+// the quietest moment (10 ms window) between a and b seconds of s (which starts at t0): the cleanest place to cut
+function origQuiet(s, t0, a, b) {
+  const W = Math.round(ORIG_SR * 0.01), i0 = Math.max(0, Math.round((a - t0) * ORIG_SR)), i1 = Math.min(s.length - W, Math.round((b - t0) * ORIG_SR));
+  if (i1 <= i0) return Math.max(a, Math.min(b, (a + b) / 2));
+  let best = i0, bestE = Infinity, e = 0;
+  for (let i = i0; i < i0 + W; i++) e += s[i] * s[i];
+  for (let i = i0; ; i++) { if (e < bestE) { bestE = e; best = i; } if (i + 1 > i1) break; e += s[i + W] * s[i + W] - s[i] * s[i]; }
+  return t0 + (best + W / 2) / ORIG_SR;
+}
+// a short stretch of the room's own background sound, so gaps never drop to digital silence
+function origRoomTone(s) {
+  const W = Math.round(ORIG_SR * 0.25); if (s.length < W * 4) return null;
+  let best = -1, bestE = Infinity;
+  for (let i = 0; i + W < s.length; i += Math.round(W / 2)) { let e = 0; for (let j = i; j < i + W; j += 4) e += s[j] * s[j]; if (e > 1e-9 && e < bestE) { bestE = e; best = i; } }
+  return best < 0 ? null : s.slice(best, best + W);
+}
 const origNorm = s => (s || '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9']/g, '').replace(/^'+|'+$/g, '');
 const ORIG_TAG = /^[\[(][^\])]{1,30}[\])]$/;
 let origBusy = false, origProg = { f: 0, item: '' }, origResult = null, origStop = false;
@@ -3014,8 +3055,11 @@ function origPlan() {
     let clips = null; const whole = bestRun(c.words, wantEnd);
     if (whole) clips = [whole];
     else { clips = []; for (let i = 0; i < c.words.length; i++) { const r = bestRun([c.words[i]], wantEnd && i === c.words.length - 1); if (!r) { clips = null; break; } clips.push(r); } }
-    if (clips) { edits.push({ t0, t1, kind: 'splice', clips, from: c.from, to: c.words.join(' ') }); stats.spliced++; }
-    else { edits.push({ t0, t1, kind: 'mute', from: c.from, to: c.words.join(' ') }); stats.muted++; }
+    // the rule may allow other wordings the reader does say ("surge caller || energy caller || caller")
+    let used = c.words.join(' ');
+    if (!clips) for (const alt of (SWAP_ALTS.get(c.words.join(' ')) || []).slice(1)) { const r = bestRun(alt, wantEnd); if (r) { clips = [r]; used = alt.join(' '); break; } }
+    if (clips) { edits.push({ t0, t1, kind: 'splice', clips, from: c.from, to: used }); stats.spliced++; }
+    else { edits.push({ t0, t1, kind: 'cut', gap: Math.min(0.12, Math.max(0.05, gapB(c.k0) + gapA(c.k1))), from: c.from, to: c.words.join(' ') }); stats.muted++; } // the reader never says it: take the word out cleanly
   }
   edits.sort((a, b) => a.t0 - b.t0);
   // drop anything that overlaps an earlier edit (cuts win because they start first or contain the rest)
@@ -3079,12 +3123,13 @@ async function origMake(onProg) {
   // the reader's own words, taken from wherever they say them
   const clipList = []; for (const e of edits) if (e.kind === 'splice') for (const c of e.clips) clipList.push(c);
   const clips = new Map(), ck = c => c[0].toFixed(3) + '|' + c[1].toFixed(3);
-  if (meta.kind === 'mp4') { let i = 0; for (const c of clipList) { if (!clips.has(ck(c))) clips.set(ck(c), await mp4Samples(f, meta, c[0], c[1])); if (++i % 20 === 0) { onProg(0.02 * i / clipList.length, `Collecting the reader's words… ${i} of ${clipList.length}`); if (origStop) throw new PauseSignal('stopped'); } } }
+  const trimClip = (s, a0, c) => { const q0 = origQuiet(s, a0, c[0] - 0.06, c[0] + 0.02), q1 = origQuiet(s, a0, c[1] - 0.02, c[1] + 0.07); return s.slice(Math.max(0, Math.round((q0 - a0) * ORIG_SR)), Math.min(s.length, Math.round((q1 - a0) * ORIG_SR))); };
+  if (meta.kind === 'mp4') { let i = 0; for (const c of clipList) { if (!clips.has(ck(c))) clips.set(ck(c), trimClip(await mp4Samples(f, meta, c[0] - ORIG_MARGIN, c[1] + ORIG_MARGIN), c[0] - ORIG_MARGIN, c)); if (++i % 20 === 0) { onProg(0.02 * i / clipList.length, `Collecting the reader's words… ${i} of ${clipList.length}`); if (origStop) throw new PauseSignal('stopped'); } } }
   else if (clipList.length) {
     const want = clipList.slice().sort((a, b) => a[0] - b[0]);
     for await (const { t0, s } of origChunks(f, meta)) {
       const t1 = t0 + s.length / ORIG_SR;
-      for (const c of want) if (c[0] >= t0 && c[1] <= t1 && !clips.has(ck(c))) clips.set(ck(c), s.slice(Math.round((c[0] - t0) * ORIG_SR), Math.round((c[1] - t0) * ORIG_SR)));
+      for (const c of want) if (c[0] - ORIG_MARGIN >= t0 && c[1] + ORIG_MARGIN <= t1 && !clips.has(ck(c))) { const a0 = c[0] - ORIG_MARGIN, w = s.slice(Math.round((a0 - t0) * ORIG_SR), Math.round((c[1] + ORIG_MARGIN - t0) * ORIG_SR)); clips.set(ck(c), trimClip(w, a0, c)); }
       onProg(0.15 * Math.min(1, t1 / Math.max(1, dur)), "Collecting the reader's words…"); if (origStop) throw new PauseSignal('stopped');
     }
   }
@@ -3102,8 +3147,8 @@ async function origMake(onProg) {
   const append = (arr, isDisc) => {
     if (!arr.length) return;
     if (isDisc || disc) {
-      for (let i = 0; i < hold.length; i++) hold[i] *= 1 - (i + 1) / hold.length;          // fade out what came before
-      arr = arr.slice(); const n = Math.min(ORIG_FADE, arr.length); for (let i = 0; i < n; i++) arr[i] *= i / n; // fade in what comes next
+      for (let i = 0; i < hold.length; i++) hold[i] *= Math.cos((i + 1) / hold.length * Math.PI / 2);          // smooth fade out of what came before
+      arr = arr.slice(); const n = Math.min(ORIG_FADE, arr.length); for (let i = 0; i < n; i++) arr[i] *= Math.sin(i / n * Math.PI / 2); // smooth fade in of what comes next
       disc = false;
     }
     const all = new Float32Array(hold.length + arr.length); all.set(hold); all.set(arr, hold.length);
@@ -3111,13 +3156,25 @@ async function origMake(onProg) {
   };
   const startCh = i => { ci = i; cw = workers[i % W]; csamples = 0; hold = new Float32Array(0); cw.postMessage({ type: 'start', sr: ORIG_SR, kbps: ORIG_KBPS }); };
   const endCh = () => { send(hold); hold = new Float32Array(0); const id = ci, p = new Promise((res, rej) => done.set(id, { res, rej })); cw.postMessage({ type: 'end', id }); results.push({ title: chs[id].title, p, seconds: csamples / ORIG_SR }); };
-  const silence = sec => new Float32Array(Math.round(sec * ORIG_SR));
+  let room = null;
+  const silence = sec => { // room tone, looped with soft overlaps
+    const n = Math.round(sec * ORIG_SR), out = new Float32Array(n); if (!room) return out;
+    const L = room.length, F = Math.min(ORIG_FADE, L >> 2), step = L - F;
+    for (let p = 0; p < n; p += step) for (let i = 0; i < L && p + i < n; i++) { const w = i < F && p > 0 ? Math.sin(i / F * Math.PI / 2) : i >= L - F ? Math.cos((i - (L - F)) / F * Math.PI / 2) : 1; out[p + i] += room[i] * w; }
+    return out;
+  };
   const rms = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / Math.max(1, a.length)); };
   startCh(0);
   let pos = 0, ei = 0; const base = meta.kind === 'mp4' ? 0.02 : 0.15;
   try {
     for await (const { t0, s } of origChunks(f, meta)) {
       const ct1 = t0 + s.length / ORIG_SR, at = t => Math.max(0, Math.min(s.length, Math.round((t - t0) * ORIG_SR)));
+      room = origRoomTone(s) || room;
+      for (let j = ei; j < edits.length && edits[j].t0 < ct1; j++) {
+        const e = edits[j]; if (e.snapped) continue;
+        if (e.t0 - 0.1 > Math.max(t0, pos) && e.t1 + 0.1 < ct1) { const a = origQuiet(s, t0, e.t0 - 0.07, e.t0 + 0.03), b = origQuiet(s, t0, e.t1 - 0.03, e.t1 + 0.08); if (b > a) { e.t0 = a; e.t1 = b; } }
+        e.snapped = true;
+      }
       while (pos < ct1 - 1e-6) {
         while (ei < edits.length && edits[ei].t1 <= pos) ei++;
         const e = edits[ei], nextCh = ci + 1 < chs.length ? chs[ci + 1].start : Infinity;
@@ -3125,7 +3182,7 @@ async function origMake(onProg) {
         if (e && pos >= e.t0 - 1e-6) {
           if (e.kind === 'splice') {
             const orig = s.subarray(at(e.t0), at(e.t1)), level = rms(orig);
-            e.clips.forEach((c, i) => { let a = clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.5, Math.min(2, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.05), true); append(a, true); });
+            e.clips.forEach((c, i) => { let a = clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.6, Math.min(1.6, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.04), true); append(a, true); });
           } else if (e.kind === 'mute') append(silence(e.t1 - e.t0), true);
           else append(silence(e.gap), true);
           disc = true; pos = Math.max(pos, e.t1); ei++; continue;
@@ -3142,7 +3199,7 @@ async function origMake(onProg) {
     return { chapters: out, stats, edits };
   } finally { workers.forEach(w => w.terminate()); URL.revokeObjectURL(src); }
 }
-function origSummary(st) { return `${st.spliced} word(s) swapped in the reader's own voice · ${st.muted} muted (the reader never says the new word) · ${st.cut} removed · ${st.passages} passage(s) cut (${fmtTime(st.cutSec)})`; }
+function origSummary(st) { return `${st.spliced} word(s) swapped in the reader's own voice · ${st.muted} taken out (the reader never says the new word) · ${st.cut} removed · ${st.passages} passage(s) cut (${fmtTime(st.cutSec)})`; }
 async function origRun() {
   if (origBusy) return; origBusy = true; origStop = false; origProg = { f: 0, item: 'Starting…' };
   try {
