@@ -77,6 +77,7 @@
       <label class="inline"><input type="checkbox" id="fSample" checked> Free Kokoro sample of the first 5 chapters</label>
       <label class="inline"><input type="checkbox" id="fBook" checked> Free Kokoro audiobook of the whole book (each chapter is voiced as soon as it's ready, so you can start listening early)</label>
       <label class="inline"><input type="checkbox" id="fOrig" checked> Original reader, cleaned: the audiobook's own narration with the words swapped and scenes cut (audiobooks only)</label>
+      <label class="inline" style="margin-left:22px"><input type="checkbox" id="fOrigOut"> Just take changed words out (no swapped-in words at all: the smoothest, but the new words are missing)</label>
       <label class="inline" style="margin-left:22px"><input type="checkbox" id="fOrigFill" checked> Words the reader never says: use the closest free voice, pitch-matched (untick to cut them out)</label>
       <label class="inline"><input type="checkbox" id="fColab" checked> Colab file for natural voices</label>
         <details style="margin-top:6px;flex-basis:100%;width:100%"><summary>Send the Colab file to Google Drive by itself (one-time setup)</summary>
@@ -2982,12 +2983,12 @@ function origMapping() {
   }
   return null;
 }
-function lcsOps(A, B) {
+function lcsOps(A, B, onEq) {
   const n = A.length, m = B.length, W = m + 1, dp = new Uint16Array((n + 1) * W);
   for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i * W + j] = A[i] === B[j] ? dp[(i + 1) * W + j + 1] + 1 : Math.max(dp[(i + 1) * W + j], dp[i * W + j + 1]);
   const hunks = []; let i = 0, j = 0, h = null;
   while (i < n || j < m) {
-    if (i < n && j < m && A[i] === B[j]) { if (h) { hunks.push(h); h = null; } i++; j++; continue; }
+    if (i < n && j < m && A[i] === B[j]) { if (h) { hunks.push(h); h = null; } if (onEq) onEq(i, j); i++; j++; continue; }
     if (!h) h = { a: i, b: i, c: j, d: j };
     if (j < m && (i >= n || dp[i * W + j + 1] >= dp[(i + 1) * W + j])) { j++; h.d = j; } else { i++; h.b = i; }
   }
@@ -3014,51 +3015,65 @@ function origPlan() {
   }
   const inCut = t => cutRanges.some(([a, b]) => t >= a && t <= b);
   // 2) word changes, paragraph by paragraph
-  const changes = [];
+  const changes = [], pieceQ = new Int8Array(P.length).fill(-1); // 1 = inside quotes (a character speaking), 0 = narration
+  const outOnly = $('fOrigOut') && $('fOrigOut').checked;
   flat.forEach(({ b }, g) => {
     const m = pt.map[g]; if (!m || m.heading || m.i0 < 0 || b.heading) return;
     if (inCut(P[m.i0].start)) return;
     const ks = [], A = []; for (let k = m.i0; k <= m.i1; k++) { const t = tok(k); if (t === null) continue; if (t) { ks.push(k); A.push(t); } }
-    const B = (b.text || '').split(/\s+/).map(w => origNorm(w.replace(/[-–—]/g, ''))).filter(Boolean);
+    const B = [], qB = []; let inQ = false;
+    for (const w of (b.text || '').split(/\s+/)) {
+      if (/^\W*[“"]/.test(w)) inQ = true;                       // an opening quote starts a character's line
+      const t = origNorm(w.replace(/[-–—]/g, ''));
+      if (t) { B.push(t); qB.push(inQ ? 1 : 0); }
+      if (/[”]|\w\W*"\W*$/.test(w)) inQ = false;              // a closing quote ends it
+    }
     if (!A.length || A.length * B.length > 4e6) return;
-    for (const h of lcsOps(A, B)) {
+    for (const h of lcsOps(A, B, (i, j) => { pieceQ[ks[i]] = qB[j]; })) {
+      const q = h.d > h.c ? qB[h.c] : (qB[Math.max(0, h.c - 1)] || 0);
+      if (h.b > h.a) for (let i = h.a; i < h.b; i++) pieceQ[ks[i]] = q;
       if (h.b === h.a) continue;                        // words added without anything removed: nothing to take out
       const k0 = ks[h.a], k1 = ks[h.b - 1];
       for (let k = k0; k <= k1; k++) excluded[k] = 1;
-      changes.push({ k0, k1, words: B.slice(h.c, h.d), from: A.slice(h.a, h.b).join(' ') });
+      changes.push({ k0, k1, q, words: B.slice(h.c, h.d), from: A.slice(h.a, h.b).join(' ') });
     }
   });
   // 3) where does the reader say the new words?
   const index = new Map(); P.forEach((p, k) => { const t = tok(k); if (t) { if (!index.has(t)) index.set(t, []); index.get(t).push(k); } });
   const gapB = k => k > 0 ? P[k].start - P[k - 1].end : 0.3, gapA = k => k + 1 < P.length ? P[k + 1].start - P[k].end : 0.3;
   const endsSentence = k => /[.!?…]["”’]?$/.test((P[k].text || '').trim());
-  function bestRun(words, wantEnd) {
+  // candidates for the new words, best first: same kind of speech (narration or a character's line), same ending
+  // (a full stop sounds different), cleanly separated by pauses, and close by in the book
+  function bestRun(words, wantEnd, wantQ = 0, nearT = 0) {
     const first = index.get(words[0]); if (!first) return null;
-    let best = null, seen = 0;
+    const found = []; let seen = 0;
     for (const k of first) {
-      if (++seen > 600) break;
+      if (++seen > 1500) break;
       const k2 = k + words.length - 1; if (k2 >= P.length) continue;
       let ok = true;
       for (let i = 0; i < words.length; i++) { const q = k + i; if (excluded[q] || tok(q) !== words[i] || (i && P[q].start - P[q - 1].end > 0.35)) { ok = false; break; } }
       if (!ok) continue;
       const dur = (P[k2].end - P[k].start) / words.length; if (dur < 0.08 || dur > 1.3) continue;
-      const score = Math.min(gapB(k), 0.2) + Math.min(gapA(k2), 0.2) + (endsSentence(k2) === wantEnd ? 0.15 : 0) - Math.abs(dur - 0.32) * 0.2;
-      if (!best || score > best.score) best = { k, k2, score };
+      const sameKind = pieceQ[k] === wantQ ? 0.6 : pieceQ[k] < 0 ? 0 : -0.6;
+      const score = sameKind + Math.min(gapB(k), 0.2) + Math.min(gapA(k2), 0.2) + (endsSentence(k2) === wantEnd ? 0.15 : 0) - Math.abs(dur - 0.32) * 0.2 - 0.3 * Math.min(1, Math.abs(P[k].start - nearT) / 3600);
+      found.push({ k, k2, score });
     }
-    if (!best) return null;
-    const { k, k2 } = best;
-    return [Math.max(P[k].start - Math.min(0.04, gapB(k) / 2), 0), P[k2].end + Math.min(0.05, gapA(k2) / 2)];
+    if (!found.length) return null;
+    found.sort((a, b) => b.score - a.score);
+    const range = ({ k, k2 }) => [Math.max(P[k].start - Math.min(0.04, gapB(k) / 2), 0), P[k2].end + Math.min(0.05, gapA(k2) / 2)];
+    const r = range(found[0]); r.cands = found.slice(0, 6).map(range); return r;
   }
   for (const c of changes) {
     const t0 = Math.max(0, P[c.k0].start - Math.min(0.03, gapB(c.k0) / 2)), t1 = P[c.k1].end + Math.min(0.04, gapA(c.k1) / 2);
     if (!c.words.length) { edits.push({ t0, t1, kind: 'cut', gap: 0.12, from: c.from }); stats.cut++; continue; }
-    const wantEnd = endsSentence(c.k1);
-    let clips = null; const whole = bestRun(c.words, wantEnd);
+    if (outOnly) { edits.push({ t0, t1, kind: 'cut', gap: Math.min(0.12, Math.max(0.05, gapB(c.k0) + gapA(c.k1))), from: c.from, to: c.words.join(' ') }); stats.cut++; continue; }
+    const wantEnd = endsSentence(c.k1), nearT = P[c.k0].start;
+    let clips = null; const whole = bestRun(c.words, wantEnd, c.q, nearT);
     if (whole) clips = [whole];
-    else { clips = []; for (let i = 0; i < c.words.length; i++) { const r = bestRun([c.words[i]], wantEnd && i === c.words.length - 1); if (!r) { clips = null; break; } clips.push(r); } }
+    else { clips = []; for (let i = 0; i < c.words.length; i++) { const r = bestRun([c.words[i]], wantEnd && i === c.words.length - 1, c.q, nearT); if (!r) { clips = null; break; } clips.push(r); } }
     // the rule may allow other wordings the reader does say ("surge caller || energy caller || caller")
     let used = c.words.join(' ');
-    if (!clips) for (const alt of (SWAP_ALTS.get(c.words.join(' ')) || []).slice(1)) { const r = bestRun(alt, wantEnd); if (r) { clips = [r]; used = alt.join(' '); break; } }
+    if (!clips) for (const alt of (SWAP_ALTS.get(c.words.join(' ')) || []).slice(1)) { const r = bestRun(alt, wantEnd, c.q, nearT); if (r) { clips = [r]; used = alt.join(' '); break; } }
     if (clips) { edits.push({ t0, t1, kind: 'splice', clips, from: c.from, to: used }); stats.spliced++; }
     else { edits.push({ t0, t1, kind: 'cut', synth: true, gap: Math.min(0.12, Math.max(0.05, gapB(c.k0) + gapA(c.k1))), from: c.from, to: c.words.join(' ') }); stats.muted++; } // the reader never says it: take the word out cleanly (or use the matched stock voice)
   }
@@ -3126,6 +3141,30 @@ async function origMake(onProg, until = Infinity) {
   const clipList = []; for (const e of edits) if (e.kind === 'splice') for (const c of e.clips) clipList.push(c);
   const clips = new Map(), ck = c => c[0].toFixed(3) + '|' + c[1].toFixed(3);
   const trimClip = (s, a0, c) => { const q0 = origQuiet(s, a0, c[0] - 0.06, c[0] + 0.02), q1 = origQuiet(s, a0, c[1] - 0.02, c[1] + 0.07); return s.slice(Math.max(0, Math.round((q0 - a0) * ORIG_SR)), Math.min(s.length, Math.round((q1 - a0) * ORIG_SR))); };
+  if (meta.kind === 'mp4') {
+    // for every swap, hear the spot it goes into and each candidate, then use the candidate closest in pitch,
+    // nudged the last little bit so it blends in
+    const sp = edits.filter(e => e.kind === 'splice'); let n = 0;
+    for (const e of sp) {
+      const around = await mp4Samples(f, meta, Math.max(0, e.t0 - 1.5), e.t1 + 1.5), want = origF0(around), lev = (() => { let s2 = 0; for (let i = 0; i < around.length; i++) s2 += around[i] * around[i]; return Math.sqrt(s2 / Math.max(1, around.length)); })();
+      e.chosen = [];
+      for (const c of e.clips) {
+        let best = null;
+        for (const cand of (c.cands || [c])) {
+          const a = trimClip(await mp4Samples(f, meta, cand[0] - ORIG_MARGIN, cand[1] + ORIG_MARGIN), cand[0] - ORIG_MARGIN, cand), f0 = origF0(a);
+          const d = want && f0 ? Math.abs(Math.log(f0 / want)) : 0.5;
+          if (!best || d < best.d) best = { a, f0, d };
+          if (!want) break;
+        }
+        let a = best.a;
+        if (want && best.f0) { const r = Math.max(0.93, Math.min(1.07, want / best.f0)); if (Math.abs(r - 1) > 0.01) a = origStretch(a, r); }
+        e.chosen.push(a);
+      }
+      e.level = lev;
+      if (++n % 10 === 0) { onProg(0.04 * n / sp.length, `Picking the best-matching words… ${n} of ${sp.length}`); if (origStop) throw new PauseSignal('stopped'); }
+    }
+    clipList.length = 0;
+  }
   if (meta.kind === 'mp4') { let i = 0; for (const c of clipList) { if (!clips.has(ck(c))) clips.set(ck(c), trimClip(await mp4Samples(f, meta, c[0] - ORIG_MARGIN, c[1] + ORIG_MARGIN), c[0] - ORIG_MARGIN, c)); if (++i % 20 === 0) { onProg(0.02 * i / clipList.length, `Collecting the reader's words… ${i} of ${clipList.length}`); if (origStop) throw new PauseSignal('stopped'); } } }
   else if (clipList.length) {
     const want = clipList.slice().sort((a, b) => a[0] - b[0]);
@@ -3169,7 +3208,7 @@ async function origMake(onProg, until = Infinity) {
   const rms = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / Math.max(1, a.length)); };
   startCh(0); stats.matched = 0;
   const matchOn = $('fOrigFill').checked;
-  let pos = 0, ei = 0; const base = meta.kind === 'mp4' ? 0.02 : 0.15;
+  let pos = 0, ei = 0; const base = meta.kind === 'mp4' ? 0.04 : 0.15;
   try {
     for await (const { t0, s: s0 } of origChunks(f, meta)) {
       if (t0 >= dur) break;
@@ -3189,7 +3228,7 @@ async function origMake(onProg, until = Infinity) {
           e.outT = outNow(); e.chTitle = chs[ci].title;
           if (e.kind === 'splice') {
             const orig = s.subarray(at(e.t0), at(e.t1)), level = rms(orig);
-            e.clips.forEach((c, i) => { let a = clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.6, Math.min(1.6, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.04), true); append(a, true); });
+            e.clips.forEach((c, i) => { let a = (e.chosen && e.chosen[i]) || clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.6, Math.min(1.6, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.04), true); append(a, true); });
           } else if (e.synth && matchOn) {
             try {
               if (!origMatch.voice) await origPickVoice(s.subarray(at(e.t0 - 20), at(e.t0 + 20)).length > ORIG_SR * 5 ? s.subarray(at(e.t0 - 20), at(e.t0 + 20)) : s);
