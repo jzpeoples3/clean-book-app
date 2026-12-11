@@ -77,6 +77,7 @@
       <label class="inline"><input type="checkbox" id="fSample" checked> Free Kokoro sample of the first 5 chapters</label>
       <label class="inline"><input type="checkbox" id="fBook" checked> Free Kokoro audiobook of the whole book (each chapter is voiced as soon as it's ready, so you can start listening early)</label>
       <label class="inline"><input type="checkbox" id="fOrig" checked> Original reader, cleaned: the audiobook's own narration with the words swapped and scenes cut (audiobooks only)</label>
+      <label class="inline" style="margin-left:22px">Swear words: <select id="fOrigSwear" style="width:auto;display:inline-block"><option value="smart" selected>take out when the sentence still works, otherwise swap (smoothest)</option><option value="swap">always swap in a mild word</option><option value="out">always take out</option></select></label>
       <label class="inline" style="margin-left:22px"><input type="checkbox" id="fOrigOut"> Just take changed words out (no swapped-in words at all: the smoothest, but the new words are missing)</label>
       <label class="inline" style="margin-left:22px"><input type="checkbox" id="fOrigFill" checked> Words the reader never says: use the closest free voice, pitch-matched (untick to cut them out)</label>
       <label class="inline"><input type="checkbox" id="fColab" checked> Colab file for natural voices</label>
@@ -3028,7 +3029,9 @@ function origPlan() {
   const inCut = t => cutRanges.some(([a, b]) => t >= a && t <= b);
   // 2) word changes, paragraph by paragraph
   const changes = [], pieceQ = new Int8Array(P.length).fill(-1); // 1 = inside quotes (a character speaking), 0 = narration
-  const outOnly = $('fOrigOut') && $('fOrigOut').checked;
+  const outOnly = $('fOrigOut') && $('fOrigOut').checked, swearMode = $('fOrigSwear') ? $('fOrigSwear').value : 'smart';
+  const swearRes = parseSwaps($('swears').value).map(r => r.re), isSwear = t => swearRes.some(re => { re.lastIndex = 0; return re.test(t); });
+  const INTENS = /^(motherfucking|fucking|fuckin|freaking|frigging|friggin|effing|damn|damned|goddamn|goddamned|bloody|bleeding|sodding|bloody)$/;
   flat.forEach(({ b }, g) => {
     const m = pt.map[g]; if (!m || m.heading || m.i0 < 0 || b.heading) return;
     if (inCut(P[m.i0].start)) return;
@@ -3078,6 +3081,18 @@ function origPlan() {
   for (const c of changes) {
     const t0 = Math.max(0, P[c.k0].start - Math.min(0.03, gapB(c.k0) / 2)), t1 = P[c.k1].end + Math.min(0.04, gapA(c.k1) / 2);
     if (!c.words.length) { edits.push({ t0, t1, kind: 'cut', gap: 0.12, from: c.from }); stats.cut++; continue; }
+    // swears: take them out when the sentence still reads fine without them (smoother than any swap)
+    if (!outOnly && swearMode !== 'swap' && isSwear(c.from)) {
+      let cutIt = swearMode === 'out';
+      if (!cutIt) {
+        const prevEnd = c.k0 === 0 || endsSentence(c.k0 - 1) || /[,;:—–-]["”’]?$/.test((P[c.k0 - 1].text || '').trim());
+        const punctAfter = /[.,!?;:…—–-]["”’]?$/.test((P[c.k1].text || '').trim());
+        if (prevEnd && punctAfter) cutIt = true;                                                         // a lone "Damn!" or "Shit, that hurt."
+        else if (prevEnd && c.k1 + 1 < P.length && /^(it|you|him|her|them|this|that|me)$/.test(tok(c.k1 + 1) || '') && /[.,!?;:…]["”’]?$/.test((P[c.k1 + 1].text || '').trim())) { c.k1++; excluded[c.k1] = 1; cutIt = true; } // "Damn it!"
+        else if (!prevEnd && c.k0 === c.k1 && INTENS.test(tok(c.k0) || '') && !punctAfter) cutIt = true;            // "the damn door" -> "the door"
+      }
+      if (cutIt) { const t1b = P[c.k1].end + Math.min(0.04, gapA(c.k1) / 2); edits.push({ t0, t1: t1b, kind: 'cut', gap: Math.min(0.1, Math.max(0.04, gapB(c.k0) + gapA(c.k1))), from: c.from, to: '' }); stats.cut++; continue; }
+    }
     if (outOnly) { edits.push({ t0, t1, kind: 'cut', gap: Math.min(0.12, Math.max(0.05, gapB(c.k0) + gapA(c.k1))), from: c.from, to: c.words.join(' ') }); stats.cut++; continue; }
     const wantEnd = endsSentence(c.k1), nearT = P[c.k0].start;
     let clips = null; const whole = bestRun(c.words, wantEnd, c.q, nearT);
