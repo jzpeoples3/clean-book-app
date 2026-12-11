@@ -1891,7 +1891,7 @@ function sampleReady() {
   const fin = finishedChapterCount(), growing = sttIncomplete();
   // wait for 5 finished chapters, or the end of the book if it has fewer
   if (growing && (sc.length < SAMPLE_CHAPTERS || sc[sc.length - 1] >= fin)) return null;
-  if (aiOn() && !$('aiStatus').classList.contains('warn') && sc.some(i => !book.docs[i].ai && (book.docs[i].rawForAi || '').length >= 200)) return null;
+  if (aiOn() && !$('aiStatus').classList.contains('warn') && aiWaitUntil - Date.now() <= 180000 && sc.some(i => !book.docs[i].ai && (book.docs[i].rawForAi || '').length >= 200)) return null;
   return sc;
 }
 function maybeKokoroSample() {
@@ -1969,9 +1969,10 @@ function aiWhen(model, tokens) {
   return now;
 }
 function aiRecord(model, tokens) { const u = aiUsage(model); u.push([Date.now(), tokens]); localStorage.setItem('cbf-ai-use|' + model, JSON.stringify(u)); }
+function whenText(t) { const d = new Date(t), tm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); return d.toDateString() === new Date().toDateString() ? 'at ' + tm : d.toDateString() === new Date(Date.now() + 86400000).toDateString() ? 'tomorrow at ' + tm : d.toLocaleDateString([], { weekday: 'long' }) + ' at ' + tm; }
 async function aiSleepUntil(t, why) {
   aiWaitUntil = t; try {
-  while (Date.now() < t) { aiStatus(`${why} Next AI check at ${new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.`); await new Promise(r => setTimeout(r, Math.min(15000, t - Date.now()))); }
+  while (Date.now() < t) { aiStatus(`${why} Next AI check ${whenText(t)}.${t - Date.now() > 180000 ? ' Voicing carries on without it meanwhile.' : ''}`); await new Promise(r => setTimeout(r, Math.min(15000, t - Date.now()))); }
   } finally { aiWaitUntil = 0; beat(); }
 }
 const AI_SYSTEM = `You help turn audiobook transcripts and ebook text into a full-cast audiobook script. You find every piece of spoken dialogue, decide which character says it, the point-of-view character, and game-style System messages. Reply with JSON only.`;
@@ -3236,7 +3237,8 @@ async function fVoiceLoop() {
     await new Promise(r => setTimeout(r, 3000));
     if (!flow.voicing || !flow.on || flow.paused || abBusy || runBusy || !book || !segments.length) continue;
     const growing = sttIncomplete();
-    const aiWanted = aiOn() && !$('aiStatus').classList.contains('warn');
+    const aiLong = aiWaitUntil - Date.now() > 180000; // AI is out of its free daily allowance: don't hold the voices back for hours
+    const aiWanted = aiOn() && !$('aiStatus').classList.contains('warn') && !aiLong;
     const have = new Set(abChapters.map(c => c.di));
     let di = -1;
     for (let i = 0; i < book.docs.length; i++) {
@@ -3305,8 +3307,9 @@ $('fStart').onclick = async () => {
     if (aiOn()) {
       fSet('ai', 'run', $('aiStatus').textContent || 'Starting…');
       await new Promise(r => setTimeout(r, 1500)); await aiSchedule();
-      await fWait(() => !aiBusy() && !runBusy);
-      if (!$('aiStatus').classList.contains('warn')) fSet('ai', 'done', $('aiStatus').textContent || 'Every chapter was checked.');
+      await fWait(() => (!aiBusy() || aiWaitUntil - Date.now() > 180000) && !runBusy);
+      if (aiBusy()) fSet('ai', 'warn', `Groq's free daily allowance is used up until ${whenText(aiWaitUntil).replace(/^at /, '')}. The rest of the chapters go ahead without the AI check; the built-in rules still clean them.`);
+      else if (!$('aiStatus').classList.contains('warn')) fSet('ai', 'done', $('aiStatus').textContent || 'Every chapter was checked.');
       await runAll(true, true);
     }
     // 4. sample (audio runs make it as soon as chapter 1 lands; ebooks make it now)
@@ -3378,7 +3381,7 @@ function fStage(k) {
     const tot = Math.max(1, aiProg.total, aiProg.done);
     f = st.state === 'done' ? 1 : Math.min(0.99, (aiProg.done + (aiProg.n ? aiProg.p / aiProg.n : 0)) / tot);
     if (flow.audio && flow.st.stt.state !== 'done') f = Math.min(f, flow.prog.stt ? flow.prog.stt.f : 0);
-    item = aiBusy() ? `chapter ${Math.min(aiProg.done + 1, tot)} of ${tot}` + (aiWaitUntil > now ? ` · waiting for Groq's free limit until ${fmtClock(aiWaitUntil)} (this is normal)` : '') : (aiProg.done ? `${aiProg.done} chapter(s) checked` : '');
+    item = aiBusy() ? `chapter ${Math.min(aiProg.done + 1, tot)} of ${tot}` + (aiWaitUntil > now ? ` · waiting for Groq's free limit, back ${whenText(aiWaitUntil)}${aiWaitUntil - now > 180000 ? ' (daily allowance used up; voicing carries on without the AI check)' : ' (this is normal)'}` : '') : (aiProg.done ? `${aiProg.done} chapter(s) checked` : '');
   } else if (k === 'book') {
     const segs = segments.filter(x => x.text !== '* * *'); let total = segs.reduce((n, x) => n + x.text.length, 0) || 1;
     if (flow.audio && flow.st.stt && flow.st.stt.state !== 'done') total = Math.max(total, fWords() * 5.8); // the rest of the book isn't transcribed yet
@@ -3428,7 +3431,7 @@ function fProgress() {
   const quiet = (Date.now() - lastBeat) / 1000;
   if (!flow.on) { $('fBeat').textContent = ''; $('fStall').hidden = true; return; }
   const waiting = aiWaitUntil > Date.now() && !$('sttGo').disabled && !abBusy;
-  $('fBeat').innerHTML = `<span class="dot${quiet > 30 && !waiting ? ' slow' : ''}"></span> ` + (waiting ? `Waiting for Groq's free limit, carries on at ${fmtClock(aiWaitUntil)}. Nothing is wrong.` : `Working · last activity ${quiet < 2 ? 'just now' : fmtTime(quiet) + ' ago'}`);
+  $('fBeat').innerHTML = `<span class="dot${quiet > 30 && !waiting ? ' slow' : ''}"></span> ` + (waiting ? `Waiting for Groq's free limit, carries on ${whenText(aiWaitUntil)}. Nothing is wrong.` : `Working · last activity ${quiet < 2 ? 'just now' : fmtTime(quiet) + ' ago'}`);
   const stalled = !waiting && quiet > 180;
   $('fStall').hidden = !stalled;
   if (stalled) $('fStall').innerHTML = `<b>Nothing has moved for ${fmtTime(quiet)}. It may have stalled.</b> Check your internet connection and keep this tab open in front with the screen on. If it doesn't start moving again within a minute, press Pause, wait for it to stop, then press Start: it carries on from where it stopped.`;
