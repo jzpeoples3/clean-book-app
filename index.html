@@ -76,6 +76,7 @@
     <div class="row" style="margin-top:8px">
       <label class="inline"><input type="checkbox" id="fSample" checked> Free Kokoro sample of the first 5 chapters</label>
       <label class="inline"><input type="checkbox" id="fBook" checked> Free Kokoro audiobook of the whole book (each chapter is voiced as soon as it's ready, so you can start listening early)</label>
+      <label class="inline"><input type="checkbox" id="fOrig" checked> Original reader, cleaned: the audiobook's own narration with the words swapped and scenes cut (audiobooks only)</label>
       <label class="inline"><input type="checkbox" id="fColab" checked> Colab file for natural voices</label>
         <details style="margin-top:6px;flex-basis:100%;width:100%"><summary>Send the Colab file to Google Drive by itself (one-time setup)</summary>
           <p class="hint">Google needs a free “client ID” that says this web page may save files to your Drive. It only ever sees files this page saves. About 5 minutes, once:</p>
@@ -2897,25 +2898,261 @@ async function localPipe() {
 }
 
 // ---------- timed text -> paragraphs, with chapter headings ----------
+const PT_CACHE = new Map(); // transcript text -> { timed pieces, which pieces make each paragraph } (for editing the original audio)
 function piecesToText(pieces, chapters, stripTags) {
-  const paras = []; let cur = '', lastEnd = null, sentences = 0, ci = 0;
-  const flush = () => { const t = cur.replace(/\s+/g, ' ').replace(/\s+([,.!?;:])/g, '$1').trim(); if (t && /\w/.test(t)) paras.push(t); cur = ''; sentences = 0; };
+  const paras = [], map = []; let cur = '', lastEnd = null, sentences = 0, ci = 0, i0 = -1, idx = -1;
+  const flush = end => { const t = cur.replace(/\s+/g, ' ').replace(/\s+([,.!?;:])/g, '$1').trim(); if (t && /\w/.test(t)) { paras.push(t); map.push({ i0, i1: end }); } cur = ''; sentences = 0; i0 = -1; };
   for (const p of pieces) {
+    idx++;
     while (chapters && ci < chapters.length && p.start >= chapters[ci].start - 0.5) {
-      flush(); paras.push('## ' + (chapters[ci].title || `Chapter ${ci + 1}`)); ci++;
+      flush(idx - 1); paras.push('## ' + (chapters[ci].title || `Chapter ${ci + 1}`)); map.push({ heading: true }); ci++;
     }
     let t = p.text || '';
     if (stripTags) t = t.replace(/[\[(][^\])]{1,30}[\])]/g, ' ');
     const gap = lastEnd == null ? 0 : p.start - lastEnd;
     const ended = /[.!?…]["”’]?\s*$/.test(cur);
-    if (cur && ended && (gap >= (p.word ? 0.9 : 0.7) || sentences >= 7)) flush();
+    if (cur && ended && (gap >= (p.word ? 0.9 : 0.7) || sentences >= 7)) flush(idx - 1);
+    if (i0 < 0) i0 = idx;
     cur += (p.word ? (cur && !/\s$/.test(cur) && !/^[\s,.!?;:'’]/.test(t) ? ' ' : '') : ' ') + t;
     if (/[.!?…]["”’]?\s*$/.test(t)) sentences++;
     lastEnd = p.end;
   }
-  flush();
-  return paras.join('\n\n');
+  flush(pieces.length - 1);
+  const text = paras.join('\n\n');
+  PT_CACHE.delete(text); PT_CACHE.set(text, { timed: pieces, map }); while (PT_CACHE.size > 4) PT_CACHE.delete(PT_CACHE.keys().next().value);
+  return text;
 }
+// ---------- Cleaned original narration: the reader's own recording, with words swapped, muted or cut ----------
+// Every word has a timestamp from the transcript. Each paragraph's original words are compared with its cleaned
+// text. A changed word is replaced with the same reader saying the new word somewhere else in the book; if the reader
+// never says it, the word is muted. Cut passages (sex scenes) are removed. No new speech is generated.
+const ORIG_SR = 32000, ORIG_KBPS = 64, ORIG_FADE = Math.round(ORIG_SR * 0.008);
+const origNorm = s => (s || '').toLowerCase().replace(/[’‘]/g, "'").replace(/[^a-z0-9']/g, '').replace(/^'+|'+$/g, '');
+const ORIG_TAG = /^[\[(][^\])]{1,30}[\])]$/;
+let origBusy = false, origProg = { f: 0, item: '' }, origResult = null, origStop = false;
+// the transcript text -> word pieces mapping that this book was built from
+function origMapping() {
+  if (!book || book.kind !== 'text') return null;
+  const flat = []; book.docs.forEach((d, di) => d.blocks.forEach((b, bi) => flat.push({ di, bi, b })));
+  for (const pt of [...PT_CACHE.values()].reverse()) {
+    if (pt.map.length !== flat.length) continue;
+    if (pt.map.every((m, i) => !!m.heading === !!flat[i].b.heading)) return { pt, flat };
+  }
+  return null;
+}
+function lcsOps(A, B) {
+  const n = A.length, m = B.length, W = m + 1, dp = new Uint16Array((n + 1) * W);
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i * W + j] = A[i] === B[j] ? dp[(i + 1) * W + j + 1] + 1 : Math.max(dp[(i + 1) * W + j], dp[i * W + j + 1]);
+  const hunks = []; let i = 0, j = 0, h = null;
+  while (i < n || j < m) {
+    if (i < n && j < m && A[i] === B[j]) { if (h) { hunks.push(h); h = null; } i++; j++; continue; }
+    if (!h) h = { a: i, b: i, c: j, d: j };
+    if (j < m && (i >= n || dp[i * W + j + 1] >= dp[(i + 1) * W + j])) { j++; h.d = j; } else { i++; h.b = i; }
+  }
+  if (h) hunks.push(h);
+  return hunks;
+}
+function origPlan() {
+  const mp = origMapping(); if (!mp) return { error: 'The cleaned book doesn\'t line up with the transcript. Press Start again so it is rebuilt from the audio, then try again.' };
+  const { pt, flat } = mp, P = pt.timed, strip = $('sttStripTags').checked;
+  if (!P.length || !P.every(p => p.word)) return { error: 'This needs word timings, which Deepgram or Groq transcripts have (the on-device transcriber doesn\'t).' };
+  const gIndex = new Map(flat.map((x, g) => [x.di + '|' + x.bi, g]));
+  const tok = k => { const p = P[k]; return strip && ORIG_TAG.test((p.text || '').trim()) ? null : origNorm(p.text); };
+  const edits = [], excluded = new Uint8Array(P.length), stats = { spliced: 0, muted: 0, cut: 0, passages: 0, cutSec: 0 };
+  // 1) cut passages
+  const cutRanges = [];
+  for (const p of passages) {
+    if (!p.cut) continue;
+    const g0 = gIndex.get(p.doc + '|' + p.start), g1 = gIndex.get(p.doc + '|' + p.end); if (g0 == null || g1 == null) continue;
+    let k0 = Infinity, k1 = -1; for (let g = g0; g <= g1; g++) { const m = pt.map[g]; if (m && !m.heading && m.i0 >= 0) { k0 = Math.min(k0, m.i0); k1 = Math.max(k1, m.i1); } }
+    if (k1 < 0) continue;
+    const t0 = Math.max(k0 ? (P[k0 - 1].end + P[k0].start) / 2 : 0, P[k0].start - 0.15), t1 = k1 + 1 < P.length ? Math.min((P[k1].end + P[k1 + 1].start) / 2, P[k1].end + 0.3) : P[k1].end + 0.3;
+    for (let k = k0; k <= k1; k++) excluded[k] = 1;
+    cutRanges.push([t0, t1]); edits.push({ t0, t1, kind: 'cut', gap: 0.7 }); stats.passages++; stats.cutSec += t1 - t0;
+  }
+  const inCut = t => cutRanges.some(([a, b]) => t >= a && t <= b);
+  // 2) word changes, paragraph by paragraph
+  const changes = [];
+  flat.forEach(({ b }, g) => {
+    const m = pt.map[g]; if (!m || m.heading || m.i0 < 0 || b.heading) return;
+    if (inCut(P[m.i0].start)) return;
+    const ks = [], A = []; for (let k = m.i0; k <= m.i1; k++) { const t = tok(k); if (t === null) continue; if (t) { ks.push(k); A.push(t); } }
+    const B = (b.text || '').split(/\s+/).map(w => origNorm(w.replace(/[-–—]/g, ''))).filter(Boolean);
+    if (!A.length || A.length * B.length > 4e6) return;
+    for (const h of lcsOps(A, B)) {
+      if (h.b === h.a) continue;                        // words added without anything removed: nothing to take out
+      const k0 = ks[h.a], k1 = ks[h.b - 1];
+      for (let k = k0; k <= k1; k++) excluded[k] = 1;
+      changes.push({ k0, k1, words: B.slice(h.c, h.d), from: A.slice(h.a, h.b).join(' ') });
+    }
+  });
+  // 3) where does the reader say the new words?
+  const index = new Map(); P.forEach((p, k) => { const t = tok(k); if (t) { if (!index.has(t)) index.set(t, []); index.get(t).push(k); } });
+  const gapB = k => k > 0 ? P[k].start - P[k - 1].end : 0.3, gapA = k => k + 1 < P.length ? P[k + 1].start - P[k].end : 0.3;
+  const endsSentence = k => /[.!?…]["”’]?$/.test((P[k].text || '').trim());
+  function bestRun(words, wantEnd) {
+    const first = index.get(words[0]); if (!first) return null;
+    let best = null, seen = 0;
+    for (const k of first) {
+      if (++seen > 600) break;
+      const k2 = k + words.length - 1; if (k2 >= P.length) continue;
+      let ok = true;
+      for (let i = 0; i < words.length; i++) { const q = k + i; if (excluded[q] || tok(q) !== words[i] || (i && P[q].start - P[q - 1].end > 0.35)) { ok = false; break; } }
+      if (!ok) continue;
+      const dur = (P[k2].end - P[k].start) / words.length; if (dur < 0.08 || dur > 1.3) continue;
+      const score = Math.min(gapB(k), 0.2) + Math.min(gapA(k2), 0.2) + (endsSentence(k2) === wantEnd ? 0.15 : 0) - Math.abs(dur - 0.32) * 0.2;
+      if (!best || score > best.score) best = { k, k2, score };
+    }
+    if (!best) return null;
+    const { k, k2 } = best;
+    return [Math.max(P[k].start - Math.min(0.04, gapB(k) / 2), 0), P[k2].end + Math.min(0.05, gapA(k2) / 2)];
+  }
+  for (const c of changes) {
+    const t0 = Math.max(0, P[c.k0].start - Math.min(0.03, gapB(c.k0) / 2)), t1 = P[c.k1].end + Math.min(0.04, gapA(c.k1) / 2);
+    if (!c.words.length) { edits.push({ t0, t1, kind: 'cut', gap: 0.12, from: c.from }); stats.cut++; continue; }
+    const wantEnd = endsSentence(c.k1);
+    let clips = null; const whole = bestRun(c.words, wantEnd);
+    if (whole) clips = [whole];
+    else { clips = []; for (let i = 0; i < c.words.length; i++) { const r = bestRun([c.words[i]], wantEnd && i === c.words.length - 1); if (!r) { clips = null; break; } clips.push(r); } }
+    if (clips) { edits.push({ t0, t1, kind: 'splice', clips, from: c.from, to: c.words.join(' ') }); stats.spliced++; }
+    else { edits.push({ t0, t1, kind: 'mute', from: c.from, to: c.words.join(' ') }); stats.muted++; }
+  }
+  edits.sort((a, b) => a.t0 - b.t0);
+  // drop anything that overlaps an earlier edit (cuts win because they start first or contain the rest)
+  const out = []; for (const e of edits) { const last = out[out.length - 1]; if (last && e.t0 < last.t1) { if (e.t1 > last.t1 && last.kind !== 'cut') last.t1 = e.t1; continue; } out.push(e); }
+  return { edits: out, stats };
+}
+// --- audio in and out ---
+async function origDecode(buf) {
+  const ctx = new OfflineAudioContext(1, 1, ORIG_SR), ab = await ctx.decodeAudioData(buf);
+  if (ab.numberOfChannels === 1) return ab.getChannelData(0).slice();
+  const out = new Float32Array(ab.length); for (let c = 0; c < ab.numberOfChannels; c++) { const d = ab.getChannelData(c); for (let i = 0; i < d.length; i++) out[i] += d[i] / ab.numberOfChannels; }
+  return out;
+}
+function mp4Frames(info, raw, span0, i0, i1) {
+  const { sizes, offsets } = info.audio; let total = 0; for (let i = i0; i < i1; i++) total += sizes[i];
+  const aot = info.asc[0] >> 3, fi = ((info.asc[0] & 7) << 1) | (info.asc[1] >> 7), ch = (info.asc[1] >> 3) & 0xf;
+  const prof = (aot >= 1 && aot <= 4 ? aot : 2) - 1, chan = ch || 2, out = new Uint8Array(total + 7 * (i1 - i0)); let o = 0;
+  for (let i = i0; i < i1; i++) {
+    const L = sizes[i] + 7;
+    out[o] = 0xff; out[o + 1] = 0xf1; out[o + 2] = (prof << 6) | (fi << 2) | (chan >> 2);
+    out[o + 3] = ((chan & 3) << 6) | (L >> 11); out[o + 4] = (L >> 3) & 0xff; out[o + 5] = ((L & 7) << 5) | 0x1f; out[o + 6] = 0xfc;
+    out.set(raw.subarray(offsets[i] - span0, offsets[i] - span0 + sizes[i]), o + 7); o += L;
+  }
+  return out.buffer;
+}
+// exactly the samples of [t0, t1) from an MP4/M4B, decoded with a little lead-in so the first frame is clean
+async function mp4Samples(f, info, t0, t1) {
+  const { times, sizes, offsets, ns } = info.audio;
+  const find = t => { let lo = 0, hi = ns; while (lo < hi) { const m = (lo + hi) >> 1; if (times[m] < t) lo = m + 1; else hi = m; } return lo; };
+  const i0 = Math.max(0, find(Math.max(0, t0 - 0.5)) - 1), i1 = Math.min(ns, find(t1) + 2);
+  if (i1 <= i0) return new Float32Array(Math.max(0, Math.round((t1 - t0) * ORIG_SR)));
+  const span0 = offsets[i0], raw = new Uint8Array(await f.slice(span0, offsets[i1 - 1] + sizes[i1 - 1]).arrayBuffer());
+  const s = await origDecode(info.asc ? mp4Frames(info, raw, span0, i0, i1) : raw.buffer);
+  const skip = Math.max(0, Math.round((t0 - times[i0]) * ORIG_SR)), n = Math.round((t1 - t0) * ORIG_SR), out = new Float32Array(n);
+  out.set(s.subarray(skip, skip + n)); return out;
+}
+async function* origChunks(f, meta) {
+  if (meta.kind === 'mp4') {
+    for (let t = 0; t < meta.duration; t += 300) yield { t0: t, s: await mp4Samples(f, meta, t, Math.min(meta.duration, t + 300)) };
+    return;
+  }
+  if (meta.kind === 'mp3') {
+    // read in slices, cut on the timeline the same way the transcriber did
+    const SLICE = 4 * 1048576; let pos = meta.id3, t = 0;
+    while (pos < f.size) { const s = await origDecode(await f.slice(pos, Math.min(f.size, pos + SLICE)).arrayBuffer()); pos += SLICE; yield { t0: t, s }; t += s.length / ORIG_SR; }
+    return;
+  }
+  throw new Error('Only M4B/M4A/MP4 and MP3 audiobooks can be edited this way.');
+}
+const ORIG_WORKER = `let enc = null, parts = [];
+self.onmessage = e => { const m = e.data;
+  if (m.type === 'start') { enc = new lamejs.Mp3Encoder(1, m.sr, m.kbps); parts = []; return; }
+  if (m.type === 'data') { const s = m.pcm; for (let i = 0; i < s.length; i += 1152) { const b = enc.encodeBuffer(s.subarray(i, i + 1152)); if (b.length) parts.push(b); } postMessage({ type: 'ack' }); return; }
+  if (m.type === 'end') { const fl = enc.flush(); if (fl.length) parts.push(fl); const n = parts.reduce((a, b) => a + b.length, 0), out = new Uint8Array(n); let o = 0; for (const b of parts) { out.set(b, o); o += b.length; } parts = []; postMessage({ type: 'done', id: m.id, mp3: out }, [out.buffer]); }
+};`;
+async function origMake(onProg) {
+  const meta = audioMeta, f = meta && meta.file;
+  if (!f) throw new Error('Choose the audiobook file first.');
+  const plan = origPlan(); if (plan.error) throw new Error(plan.error);
+  const { edits, stats } = plan, dur = meta.duration || 0;
+  // the reader's own words, taken from wherever they say them
+  const clipList = []; for (const e of edits) if (e.kind === 'splice') for (const c of e.clips) clipList.push(c);
+  const clips = new Map(), ck = c => c[0].toFixed(3) + '|' + c[1].toFixed(3);
+  if (meta.kind === 'mp4') { let i = 0; for (const c of clipList) { if (!clips.has(ck(c))) clips.set(ck(c), await mp4Samples(f, meta, c[0], c[1])); if (++i % 20 === 0) { onProg(0.02 * i / clipList.length, `Collecting the reader's words… ${i} of ${clipList.length}`); if (origStop) throw new PauseSignal('stopped'); } } }
+  else if (clipList.length) {
+    const want = clipList.slice().sort((a, b) => a[0] - b[0]);
+    for await (const { t0, s } of origChunks(f, meta)) {
+      const t1 = t0 + s.length / ORIG_SR;
+      for (const c of want) if (c[0] >= t0 && c[1] <= t1 && !clips.has(ck(c))) clips.set(ck(c), s.slice(Math.round((c[0] - t0) * ORIG_SR), Math.round((c[1] - t0) * ORIG_SR)));
+      onProg(0.15 * Math.min(1, t1 / Math.max(1, dur)), "Collecting the reader's words…"); if (origStop) throw new PauseSignal('stopped');
+    }
+  }
+  // chapters of the new file
+  let chs = (meta.chapters || []).filter(c => c.start < dur - 1).map((c, i) => ({ start: i ? c.start : 0, title: c.title || `Chapter ${i + 1}` }));
+  if (!chs.length) { chs = []; for (let t = 0, i = 1; t < Math.max(dur, 1); t += 1800, i++) chs.push({ start: t, title: `Part ${i}` }); }
+  // encoders
+  const W = Math.max(1, Math.min(4, Math.floor((navigator.hardwareConcurrency || 4) / 2)));
+  const src = URL.createObjectURL(new Blob([document.getElementById('lameSrc').textContent + '\n' + ORIG_WORKER], { type: 'text/javascript' }));
+  const workers = [], done = new Map(); let pending = 0, ackWait = null;
+  for (let i = 0; i < W; i++) { const w = new Worker(src); w.onmessage = e => { if (e.data.type === 'ack') { pending--; if (ackWait && pending < 10) { const r = ackWait; ackWait = null; r(); } } else if (e.data.type === 'done') { const d = done.get(e.data.id); d.res(e.data.mp3); } }; w.onerror = e => { for (const d of done.values()) d.rej(new Error('The MP3 encoder stopped: ' + (e.message || 'unknown error'))); }; workers.push(w); }
+  const results = [];
+  let ci = -1, cw = null, csamples = 0, hold = new Float32Array(0), disc = false;
+  const send = arr => { if (!arr.length) return; const i16 = new Int16Array(arr.length); for (let i = 0; i < arr.length; i++) { const v = arr[i]; i16[i] = (v > 1 ? 1 : v < -1 ? -1 : v) * 0x7fff; } pending++; cw.postMessage({ type: 'data', pcm: i16 }, [i16.buffer]); csamples += arr.length; };
+  const append = (arr, isDisc) => {
+    if (!arr.length) return;
+    if (isDisc || disc) {
+      for (let i = 0; i < hold.length; i++) hold[i] *= 1 - (i + 1) / hold.length;          // fade out what came before
+      arr = arr.slice(); const n = Math.min(ORIG_FADE, arr.length); for (let i = 0; i < n; i++) arr[i] *= i / n; // fade in what comes next
+      disc = false;
+    }
+    const all = new Float32Array(hold.length + arr.length); all.set(hold); all.set(arr, hold.length);
+    const keep = Math.min(ORIG_FADE, all.length); send(all.subarray(0, all.length - keep)); hold = all.slice(all.length - keep);
+  };
+  const startCh = i => { ci = i; cw = workers[i % W]; csamples = 0; hold = new Float32Array(0); cw.postMessage({ type: 'start', sr: ORIG_SR, kbps: ORIG_KBPS }); };
+  const endCh = () => { send(hold); hold = new Float32Array(0); const id = ci, p = new Promise((res, rej) => done.set(id, { res, rej })); cw.postMessage({ type: 'end', id }); results.push({ title: chs[id].title, p, seconds: csamples / ORIG_SR }); };
+  const silence = sec => new Float32Array(Math.round(sec * ORIG_SR));
+  const rms = a => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * a[i]; return Math.sqrt(s / Math.max(1, a.length)); };
+  startCh(0);
+  let pos = 0, ei = 0; const base = meta.kind === 'mp4' ? 0.02 : 0.15;
+  try {
+    for await (const { t0, s } of origChunks(f, meta)) {
+      const ct1 = t0 + s.length / ORIG_SR, at = t => Math.max(0, Math.min(s.length, Math.round((t - t0) * ORIG_SR)));
+      while (pos < ct1 - 1e-6) {
+        while (ei < edits.length && edits[ei].t1 <= pos) ei++;
+        const e = edits[ei], nextCh = ci + 1 < chs.length ? chs[ci + 1].start : Infinity;
+        if (pos >= nextCh - 1e-6) { endCh(); startCh(ci + 1); continue; }
+        if (e && pos >= e.t0 - 1e-6) {
+          if (e.kind === 'splice') {
+            const orig = s.subarray(at(e.t0), at(e.t1)), level = rms(orig);
+            e.clips.forEach((c, i) => { let a = clips.get(ck(c)) || new Float32Array(0); const r = rms(a); if (level > 1e-4 && r > 1e-4) { const g = Math.max(0.5, Math.min(2, level / r)); a = a.map(v => v * g); } if (i) append(silence(0.05), true); append(a, true); });
+          } else if (e.kind === 'mute') append(silence(e.t1 - e.t0), true);
+          else append(silence(e.gap), true);
+          disc = true; pos = Math.max(pos, e.t1); ei++; continue;
+        }
+        const until = Math.min(ct1, nextCh, e ? e.t0 : Infinity);
+        append(s.subarray(at(pos), at(until)), false); pos = until;
+      }
+      while (pending >= 10) await new Promise(r => ackWait = r);
+      onProg(base + (1 - base) * Math.min(1, ct1 / Math.max(1, dur)), `${fmtTime(Math.min(ct1, dur))} of ${fmtTime(dur)} done`);
+      if (origStop) throw new PauseSignal('stopped');
+    }
+    endCh();
+    const out = []; for (const r of results) out.push({ title: r.title, seconds: r.seconds, blob: new Blob([await r.p], { type: 'audio/mpeg' }) });
+    return { chapters: out, stats, edits };
+  } finally { workers.forEach(w => w.terminate()); URL.revokeObjectURL(src); }
+}
+function origSummary(st) { return `${st.spliced} word(s) swapped in the reader's own voice · ${st.muted} muted (the reader never says the new word) · ${st.cut} removed · ${st.passages} passage(s) cut (${fmtTime(st.cutSec)})`; }
+async function origRun() {
+  if (origBusy) return; origBusy = true; origStop = false; origProg = { f: 0, item: 'Starting…' };
+  try {
+    const r = await origMake((f, item) => { origProg = { f, item }; beat(); if (flow.on) fRender(); });
+    origResult = r; const name = book.name + ' (clean, original reader)';
+    const file = new Blob([id3Chapters(book.name + ' (clean)', r.chapters), ...r.chapters.map(c => c.blob)], { type: 'audio/mpeg' });
+    return { file, name: name + '.mp3', summary: origSummary(r.stats) };
+  } finally { origBusy = false; }
+}
+
 
 // ---------- estimate ----------
 function showEstimate() {
@@ -3138,7 +3375,8 @@ const STAGES = [
   ['ai', 'AI check: speakers, swears, spellcasting, sex scenes (Groq)'],
   ['sample', 'Free Kokoro sample (first 5 chapters)'],
   ['book', 'Free Kokoro audiobook'],
-  ['colab', 'Colab file for natural voices']
+  ['colab', 'Colab file for natural voices'],
+  ['orig', 'Original reader, cleaned (the real narration, edited)']
 ];
 const ICON = { wait: '○', run: '✱', done: '✓', skip: '–', warn: '⚠' };
 function fSet(k, state, text) { flow.st[k] = { state, text: text || '' }; fRender(); }
@@ -3241,6 +3479,7 @@ $('fPause').onclick = () => {
   flow.paused = true;
   if ($('sttGo').disabled) $('sttStop').onclick();
   if (abBusy) abStop = true;
+  if (origBusy) origStop = true;
   $('fMsg').textContent = 'Pausing… Press Start later to carry on where it stopped.';
 };
 
@@ -3331,7 +3570,7 @@ $('fStart').onclick = async () => {
   $('fFiles').innerHTML = ''; $('fOut').hidden = true; $('fColabHow').hidden = true;
   fSet('stt', flow.audio ? 'run' : 'skip', flow.audio ? 'Starting…' : 'Not needed for an ebook or text file.');
   fSet('clean', 'wait'); fSet('ai', aiOn() ? 'wait' : 'skip', aiOn() ? '' : 'Add a Groq key to turn this on. The built-in tagger is used instead.');
-  fSet('sample', $('fSample').checked ? 'wait' : 'skip'); fSet('book', $('fBook').checked ? 'wait' : 'skip'); fSet('colab', $('fColab').checked ? 'wait' : 'skip');
+  fSet('sample', $('fSample').checked ? 'wait' : 'skip'); fSet('book', $('fBook').checked ? 'wait' : 'skip'); fSet('colab', $('fColab').checked ? 'wait' : 'skip'); fSet('orig', flow.audio && $('fOrig').checked ? 'wait' : 'skip');
   $('fStart').disabled = true; $('fPause').disabled = false; $('fMsg').textContent = 'Working… leave this tab open.';
   clearInterval(fTimer); fTimer = setInterval(fWatch, 1000); beat(); fWake(true);
   flow.voiceTried = new Set(); flow.voicing = $('fBook').checked || $('fSample').checked; const voicer = flow.voicing ? fVoiceLoop() : Promise.resolve();
@@ -3392,6 +3631,12 @@ $('fStart').onclick = async () => {
       if (gTok && Date.now() < gTokExp - 120000) sendColab(true); else $('fDriveMsg').textContent = gidOk($('fGid').value) ? 'Press Send to Google Drive.' : '';
       fSet('colab', 'done', `Saved "${name}.colab.json". See the 3 steps below.`);
     }
+    // 5b. the original narration, edited: same reader, words swapped from their own recording, scenes cut
+    if (flow.audio && $('fOrig').checked && flow.st.orig && flow.st.orig.state !== 'done') {
+      fSet('orig', 'run', 'Editing the original recording…');
+      try { const r = await origRun(); fSave(r.file, r.name, 'Original reader, cleaned (MP3)'); fSet('orig', 'done', r.summary); }
+      catch (e) { if (e instanceof PauseSignal) { fSet('orig', 'wait', 'Paused. Press Start to make it again.'); return; } console.error(e); fSet('orig', 'warn', e.message || String(e)); }
+    }
     // 6. the whole free audiobook
     if ($('fBook').checked) {
       flow.voicing = false; await voicer; await fWait(() => !abBusy);
@@ -3445,6 +3690,8 @@ function fStage(k) {
     const n = book ? book.docs.filter((d, i) => segs.some(x => x.di === i)).length : 0;
     item = `${have.size} of ${n} chapters voiced` + (flow.audio && flow.st.stt.state !== 'done' ? ' so far (more as they are transcribed)' : '') + (cur ? ' · ' + ($('abStatus').textContent.match(/line \d+ of \d+/) || [''])[0] : '');
     if (koSpeed.chars > 300) eta = koSpeed.ms / 1000 / koSpeed.chars * (total - done);
+  } else if (k === 'orig') {
+    f = st.state === 'done' ? 1 : origProg.f; item = origBusy ? origProg.item : '';
   } else if (k === 'sample') {
     const sc = sampleChapters(), have = sc.filter(i => abChapters.some(c => c.di === i)).length, pr = $('abProg');
     const cur = abBusy && pr.max ? pr.value / pr.max : 0;
@@ -3459,7 +3706,7 @@ function fStage(k) {
 function fExpected(k) {
   // rough seconds each stage takes, used to weight the overall bar before real speeds are measured
   const words = fWords(), chars = words * 5.8, spc = koSpeed.chars > 300 ? koSpeed.ms / 1000 / koSpeed.chars : 0.05;
-  return { stt: (audioMeta && audioMeta.duration || 0) / 20, clean: 5, ai: words / 7500 * 60 + 10, sample: Math.min(chars, 15000) * spc, book: chars * spc, colab: 2 }[k];
+  return { stt: (audioMeta && audioMeta.duration || 0) / 20, clean: 5, ai: words / 7500 * 60 + 10, sample: Math.min(chars, 15000) * spc, book: chars * spc, colab: 2, orig: (audioMeta && audioMeta.duration || 0) / 40 }[k];
 }
 let fSig = '';
 function fProgress() {
