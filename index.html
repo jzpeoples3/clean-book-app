@@ -77,6 +77,17 @@
       <label class="inline"><input type="checkbox" id="fSample" checked> Free Kokoro sample of the first 5 chapters</label>
       <label class="inline"><input type="checkbox" id="fBook" checked> Free Kokoro audiobook of the whole book (each chapter is voiced as soon as it's ready, so you can start listening early)</label>
       <label class="inline"><input type="checkbox" id="fColab" checked> Colab file for natural voices</label>
+        <details style="margin-top:6px;flex-basis:100%;width:100%"><summary>Send the Colab file to Google Drive by itself (one-time setup)</summary>
+          <p class="hint">Google needs a free “client ID” that says this web page may save files to your Drive. It only ever sees files this page saves. About 5 minutes, once:</p>
+          <ol class="hint">
+            <li>Go to <a href="https://console.cloud.google.com/projectcreate" target="_blank" rel="noopener">console.cloud.google.com/projectcreate</a>, name it “Clean Book”, Create.</li>
+            <li>Open <a href="https://console.cloud.google.com/apis/library/drive.googleapis.com" target="_blank" rel="noopener">Google Drive API</a> and press <b>Enable</b>.</li>
+            <li>Open <a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener">Google Auth Platform</a> → Get started. App name “Clean Book”, your email, Audience <b>External</b>, finish. Then <b>Audience</b> → Test users → add your own Gmail.</li>
+            <li><b>Clients</b> → Create client → Web application. Under Authorized JavaScript origins add <code>https://jzpeoples3.github.io</code>. Create, and copy the Client ID.</li>
+            <li>Paste it here. It's saved on this device only.</li>
+          </ol>
+          <label for="fGid">Google client ID</label><input id="fGid" autocomplete="off" placeholder="1234…apps.googleusercontent.com">
+        </details>
     </div>
     <div class="row" style="margin-top:10px"><button id="fStart" style="font-size:1.1rem;padding:12px 28px">Start</button><button class="secondary" id="fPause" disabled>Pause</button><span id="fMsg" class="hint"></span></div>
     <div id="fOverall" hidden>
@@ -97,7 +108,9 @@
       <h3>Your files</h3>
       <div class="row" id="fFiles"></div>
       <div id="fColabHow" class="note" hidden>
-        <b>Natural voices in Google Colab (free):</b> 1. Put <code id="fColabName">the .colab.json file</code> in the <b>Audiobooks</b> folder of your Google Drive. 2. Open the notebook (<a href="https://colab.research.google.com/drive/18jVjH0pfGWe0t3lSPz_2xuSZUgwOxBJn" target="_blank" rel="noopener">your copy in Drive</a>, or <a href="#" id="fNb">download it</a> and open it at colab.research.google.com). 3. Choose Runtime → Change runtime type → T4 GPU, then Runtime → Run all. The finished M4B and MP3 land in the same Drive folder.
+        <b>Natural voices in Google Colab (free):</b> 1. Put <code id="fColabName">the .colab.json file</code> in your Google Drive (the Audiobooks folder or the top level), or press <b>Send to Google Drive</b> below. 2. Open the notebook (<a href="https://colab.research.google.com/drive/1_uRxx5gdYpPWW7pciCetpkX9byUtfVfO" target="_blank" rel="noopener">your copy in Drive</a>, or <a href="#" id="fNb">download it</a> and open it at colab.research.google.com). 3. Choose Runtime → Change runtime type → T4 GPU, then Runtime → Run all. The finished M4B and MP3 land in the same Drive folder.
+        <div class="row" style="margin-top:8px"><button id="fDrive">Send to Google Drive</button> <span id="fDriveMsg" class="hint"></span></div>
+
       </div>
     </div>
     <details style="margin-top:12px"><summary>Moving a run over from another copy of this app?</summary>
@@ -342,7 +355,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   {
    "cell_type": "markdown",
    "metadata": {},
-   "source": "# \ud83c\udfa7 Free natural-voice audiobook maker\n\nTurns a voice-tagged book from the **Clean Audiobook Maker** app into a full-cast audiobook on Google's free GPU. Two free voice engines:\n- **Kokoro (fast)**: the same voices as the app, but on a GPU. A whole book usually takes **15 to 40 minutes**.\n- **Chatterbox (most natural)**: more lifelike, but slow: a long book takes several free sessions over a few days.\n\n Each speaker gets their own voice: the point-of-view narrator, System messages, and every character. You get one **M4B with chapters**, an **MP3**, and one MP3 per chapter, all saved in your Google Drive.\n\n**First time, on your phone or computer:**\n1. Tap **Runtime \u2192 Change runtime type \u2192 T4 GPU \u2192 Save**.\n2. Tap **Runtime \u2192 Run all**. Allow Google Drive access when asked.\n3. Step 2 makes a short sample so you can hear the voices (about 5 minutes the first time).\n4. For your book: the app's Start button saves a `.colab.json` file. Put it in the **Audiobooks** folder in your Google Drive, then run Step 3 (with Run all, it runs by itself).\n\nPick the engine at the top of Step 1. Kokoro is the default.\n\n**If it stops** (Colab disconnects after a while, or the free GPU runs out for the day), just come back and press **Runtime \u2192 Run all** again. Finished lines and chapters are saved in Drive, so it carries on where it left off.\n\n**Want a specific voice for someone?** Put a 10-second clean recording named after the speaker in `Audiobooks/_voices/custom/`, for example `Rook.wav`. Use `__NARRATOR__.wav` for the plain narrator and `__SYSTEM__.wav` for System messages."
+   "source": "# \ud83c\udfa7 Free natural-voice audiobook maker\n\nTurns a voice-tagged book from the **Clean Audiobook Maker** app into a full-cast audiobook on Google's free GPU. Two free voice engines:\n- **Kokoro (fast)**: the same voices as the app, but on a GPU. A whole book usually takes **15 to 40 minutes**.\n- **Chatterbox (most natural)**: more lifelike, but slow: a long book takes several free sessions over a few days.\n\n Each speaker gets their own voice: the point-of-view narrator, System messages, and every character. You get one **M4B with chapters**, an **MP3**, and one MP3 per chapter, all saved in your Google Drive.\n\n**First time, on your phone or computer:**\n1. Tap **Runtime \u2192 Change runtime type \u2192 T4 GPU \u2192 Save**.\n2. Tap **Runtime \u2192 Run all**. Allow Google Drive access when asked.\n3. Step 2 makes a short sample so you can hear the voices (about 5 minutes the first time).\n4. For your book: the app's Start button saves a `.colab.json` file. Press **Send to Google Drive** in the app (or put it in the **Audiobooks** folder in your Google Drive), then run Step 3 (with Run all, it runs by itself).\n\nPick the engine at the top of Step 1. Kokoro is the default.\n\n**If it stops** (Colab disconnects after a while, or the free GPU runs out for the day), just come back and press **Runtime \u2192 Run all** again. Finished lines and chapters are saved in Drive, so it carries on where it left off.\n\n**Want a specific voice for someone?** Put a 10-second clean recording named after the speaker in `Audiobooks/_voices/custom/`, for example `Rook.wav`. Use `__NARRATOR__.wav` for the plain narrator and `__SYSTEM__.wav` for System messages."
   },
   {
    "cell_type": "code",
@@ -382,7 +395,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
    },
    "execution_count": null,
    "outputs": [],
-   "source": "#@title Step 3 \u00b7 Make your audiobook\n#@markdown Leave **book_file** empty to use the newest `.colab.json` in your Audiobooks folder.\nbook_file = \"\" #@param {type:\"string\"}\n#@markdown **Kokoro speed** (Kokoro only): 1.0 is normal.\nkokoro_speed = 1.0 #@param {type:\"slider\", min:0.8, max:1.3, step:0.05}\n#@markdown **Expressiveness** (Chatterbox only): 0.5 is natural. Higher is more dramatic.\nexpressiveness = 0.5 #@param {type:\"slider\", min:0.25, max:1.0, step:0.05}\n#@markdown **Pacing** (Chatterbox only): lower is slower and more deliberate (0.3 suits fast voices).\npacing = 0.5 #@param {type:\"slider\", min:0.2, max:0.8, step:0.05}\n#@markdown Make only the first few chapters (0 = the whole book):\nfirst_chapters = 0 #@param {type:\"integer\"}\nimport glob, os\nfrom IPython.display import Audio, display\nif not book_file:\n    found = sorted(glob.glob(os.path.join(BASE, '*.colab.json')), key=os.path.getmtime)\n    if not found: raise SystemExit('No .colab.json in your Audiobooks folder yet. The app saves one when you press Start; put it in Google Drive \u2192 Audiobooks, then run this step again.')\n    book_file = found[-1]\nelif not os.path.isabs(book_file): book_file = os.path.join(BASE, book_file)\nprint('\ud83d\udcd6 Book:', os.path.basename(book_file))\nENGINE = os.environ.get('VOICE_ENGINE', 'kokoro')\nprint('\ud83d\udd0a Voices:', 'Kokoro (fast)' if ENGINE == 'kokoro' else 'Chatterbox (most natural)')\nresult = (make_book_kokoro(book_file, speed=kokoro_speed, only_first=first_chapters or None) if ENGINE == 'kokoro'\n          else make_book(book_file, exaggeration=expressiveness, cfg=pacing, only_first=first_chapters or None))\nprint('\\n\ud83c\udf89 Done!' if result['complete'] else '\\n\u23f8 Partly done.', result['chapters'], 'chapters,', result['length'])\nprint('M4B (chapters, for audiobook apps):', result['m4b'])\nprint('MP3:', result['mp3'])\nprint('Single chapters:', os.path.dirname(result['mp3']) + '/chapters')\nfirst = sorted(glob.glob(os.path.join(os.path.dirname(result['mp3']), 'chapters', '*.mp3')))\nif first: display(Audio(first[0]))\n"
+   "source": "#@title Step 3 \u00b7 Make your audiobook\n#@markdown Leave **book_file** empty to use the newest `.colab.json` in your Audiobooks folder.\nbook_file = \"\" #@param {type:\"string\"}\n#@markdown **Kokoro speed** (Kokoro only): 1.0 is normal.\nkokoro_speed = 1.0 #@param {type:\"slider\", min:0.8, max:1.3, step:0.05}\n#@markdown **Expressiveness** (Chatterbox only): 0.5 is natural. Higher is more dramatic.\nexpressiveness = 0.5 #@param {type:\"slider\", min:0.25, max:1.0, step:0.05}\n#@markdown **Pacing** (Chatterbox only): lower is slower and more deliberate (0.3 suits fast voices).\npacing = 0.5 #@param {type:\"slider\", min:0.2, max:0.8, step:0.05}\n#@markdown Make only the first few chapters (0 = the whole book):\nfirst_chapters = 0 #@param {type:\"integer\"}\nimport glob, os\nfrom IPython.display import Audio, display\nif not book_file:\n    found = sorted(glob.glob(os.path.join(BASE, '*.colab.json')) + glob.glob(os.path.join(os.path.dirname(BASE.rstrip('/')), '*.colab.json')), key=os.path.getmtime)  # Audiobooks folder, or the top of My Drive (where the app's Send to Google Drive puts it)\n    if not found: raise SystemExit('No .colab.json in your Google Drive yet. In the app press Send to Google Drive (or put the file in Google Drive \u2192 Audiobooks), then run this step again.')\n    book_file = found[-1]\nelif not os.path.isabs(book_file): book_file = os.path.join(BASE, book_file)\nprint('\ud83d\udcd6 Book:', os.path.basename(book_file))\nENGINE = os.environ.get('VOICE_ENGINE', 'kokoro')\nprint('\ud83d\udd0a Voices:', 'Kokoro (fast)' if ENGINE == 'kokoro' else 'Chatterbox (most natural)')\nresult = (make_book_kokoro(book_file, speed=kokoro_speed, only_first=first_chapters or None) if ENGINE == 'kokoro'\n          else make_book(book_file, exaggeration=expressiveness, cfg=pacing, only_first=first_chapters or None))\nprint('\\n\ud83c\udf89 Done!' if result['complete'] else '\\n\u23f8 Partly done.', result['chapters'], 'chapters,', result['length'])\nprint('M4B (chapters, for audiobook apps):', result['m4b'])\nprint('MP3:', result['mp3'])\nprint('Single chapters:', os.path.dirname(result['mp3']) + '/chapters')\nfirst = sorted(glob.glob(os.path.join(os.path.dirname(result['mp3']), 'chapters', '*.mp3')))\nif first: display(Audio(first[0]))\n"
   },
   {
    "cell_type": "markdown",
@@ -3259,7 +3272,45 @@ async function fVoiceLoop() {
     if (wantSample) { const ready = sampleReady(); if (ready && ready.every(i => abChapters.some(c => c.di === i))) buildSample(ready); }
   }
 }
+// ---------- Send the Colab file straight to Google Drive (Google sign-in, drive.file scope: only files this page makes) ----------
+let gTok = null, gTokExp = 0, gisP = null, lastColab = null;
+const gidOk = v => /\.apps\.googleusercontent\.com$/.test(v.trim());
+function gis() { return gisP || (gisP = new Promise((res, rej) => { if (window.google && google.accounts && google.accounts.oauth2) return res(); const sc = document.createElement('script'); sc.src = 'https://accounts.google.com/gsi/client'; sc.onload = () => res(); sc.onerror = () => { gisP = null; rej(new Error('Could not load Google sign-in.')); }; document.head.appendChild(sc); })); }
+function gToken() {
+  return new Promise((res, rej) => {
+    if (gTok && Date.now() < gTokExp - 120000) return res(gTok);
+    const id = $('fGid').value.trim();
+    if (!gidOk(id)) return rej(new Error('Do the one-time setup below first and paste your Google client ID.'));
+    if (!(window.google && google.accounts && google.accounts.oauth2)) { gis().catch(() => {}); return rej(new Error('Google sign-in is still loading. Press the button again.')); }
+    google.accounts.oauth2.initTokenClient({ client_id: id, scope: 'https://www.googleapis.com/auth/drive.file',
+      callback: r => { if (r.error) return rej(new Error('Google sign-in: ' + (r.error_description || r.error))); gTok = r.access_token; gTokExp = Date.now() + (+r.expires_in || 3600) * 1000; res(gTok); },
+      error_callback: e => rej(new Error(e && e.type === 'popup_failed_to_open' ? 'The Google sign-in window was blocked. Allow pop-ups for this page and try again.' : 'Google sign-in was closed.')) }).requestAccessToken();
+  });
+}
+async function driveUpload(blob, name) {
+  const tok = await gToken();
+  const fd = new FormData();
+  fd.append('metadata', new Blob([JSON.stringify({ name, mimeType: 'application/json' })], { type: 'application/json' }));
+  fd.append('file', blob, name);
+  const r = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name', { method: 'POST', headers: { Authorization: 'Bearer ' + tok }, body: fd });
+  if (!r.ok) { if (r.status === 401) gTok = null; throw new Error(`Google Drive refused the upload (${r.status}). ${(await r.text()).replace(/\s+/g, ' ').slice(0, 160)}`); }
+  return r.json();
+}
+async function sendColab(auto) {
+  if (!lastColab) return ($('fDriveMsg').textContent = 'Press Start first; the Colab file is made at the end of the run.');
+  $('fDrive').disabled = true; $('fDriveMsg').textContent = 'Sending to Google Drive…';
+  try {
+    await driveUpload(lastColab.blob, lastColab.name);
+    $('fDriveMsg').innerHTML = `Sent “${esc(lastColab.name)}” to your Google Drive. Now <a href="https://colab.research.google.com/drive/1_uRxx5gdYpPWW7pciCetpkX9byUtfVfO" target="_blank" rel="noopener">open the notebook</a>, pick T4 GPU and press Run all.`;
+  } catch (e) { $('fDriveMsg').textContent = (auto ? 'Could not send it by itself: ' : '') + e.message + (auto ? ' Press Send to Google Drive.' : ''); }
+  finally { $('fDrive').disabled = false; }
+}
+$('fGid').value = localStorage.getItem('cbf-gclient') || '';
+if (gidOk($('fGid').value)) gis().catch(() => {});
+$('fGid').oninput = () => { const v = $('fGid').value.trim(); localStorage.setItem('cbf-gclient', v); if (gidOk(v)) gis().catch(() => {}); };
+$('fDrive').onclick = () => sendColab(false);
 $('fStart').onclick = async () => {
+  if ($('fColab').checked && gidOk($('fGid').value)) gToken().catch(() => {});
   const f = $('fFile').files[0] || $('audioFile').files[0] || $('file').files[0];
   if (!f) return ($('fMsg').textContent = 'Choose your audiobook or ebook first.');
   flow.audio = AUDIO_RE.test(f.name) || /^audio\//.test(f.type);
@@ -3337,6 +3388,8 @@ $('fStart').onclick = async () => {
       const [a, z] = [0, book.docs.length - 1]; $('chapFrom').value = a; $('chapTo').value = z;
       fSave(new Blob([JSON.stringify(colabExport())], { type: 'application/json' }), name + '.colab.json', 'Colab file (.colab.json)');
       $('fColabName').textContent = name + '.colab.json'; $('fColabHow').hidden = false;
+      lastColab = { blob: new Blob([JSON.stringify(colabExport())], { type: 'application/json' }), name: name + '.colab.json' };
+      if (gTok && Date.now() < gTokExp - 120000) sendColab(true); else $('fDriveMsg').textContent = gidOk($('fGid').value) ? 'Press Send to Google Drive.' : '';
       fSet('colab', 'done', `Saved "${name}.colab.json". See the 3 steps below.`);
     }
     // 6. the whole free audiobook
