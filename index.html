@@ -124,6 +124,22 @@
     </details>
   </section>
 
+  <section id="fixes">
+    <h2><span class="n">✎</span>Fix a finished book</h2>
+    <p class="hint">For misses the first pass left behind: misheard names, a word that should be swapped, a phrase that reads wrong. Add one fix per line as <code>wrong =&gt; right</code>. Your list is saved in this browser and is also used every time you press Start. Then pick a cleaned EPUB or TXT and press the button. Your book never leaves your device: the fixes run on this page and the fixed copy downloads straight to you.</p>
+    <textarea id="myfixes" class="rules" spellcheck="false"></textarea>
+    <p class="hint">Matches whole words, ignores upper or lower case and keeps capitals. Lines starting with # are notes.</p>
+    <div class="grid2">
+      <label for="fxFile">Book to fix</label>
+      <input type="file" id="fxFile" accept=".epub,.txt,text/plain,application/epub+zip">
+    </div>
+    <label class="inline"><input type="checkbox" id="fxLists" checked> Also run the swear and energy-call word lists (from Advanced, step 2)</label>
+    <div class="row"><button id="fxRun">Apply fixes and download</button></div>
+    <div id="fxReport" class="hint"></div>
+    <div class="row"><input type="text" id="fxFind" placeholder="Look up a word in the fixed book, e.g. magic" style="flex:1"> <button class="secondary" id="fxFindBtn">Look up</button></div>
+    <div id="fxFound" class="hint"></div>
+  </section>
+
   <details id="advanced"><summary><b>Advanced: settings, review and manual steps</b> (optional)</summary>
 
 
@@ -1091,7 +1107,8 @@ async function runAll(analyze, quiet) {
     await applyAi();
     const swapRules = parseSwaps($('swears').value);
     const magicRules = parseSwaps($('magic').value);
-    const ARTICLE_FIX = parseSwaps('a energy => an energy\na energy-charged => an energy-charged');
+    const myRules = parseSwaps($('myfixes').value);
+    const ARTICLE_FIX = parseSwaps(ARTICLE_RULES);
     const swearCounts = new Map(), magicCounts = new Map();
     const swearChanges = [], magicChanges = [];
     let paraCount = 0;
@@ -1102,6 +1119,7 @@ async function runAll(analyze, quiet) {
       const t1 = blockText(b);
       swapInBlock(b, magicRules, magicCounts);
       swapInBlock(b, ARTICLE_FIX, null);
+      swapInBlock(b, myRules, null);
       const t2 = blockText(b);
       for (const [x, y] of changedSentences(t0, t1)) swearChanges.push({ di, x, y });
       for (const [x, y] of changedSentences(t1, t2)) magicChanges.push({ di, x, y });
@@ -2319,6 +2337,72 @@ function save(blob, name) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
+
+// ---------- my fixes: a personal fix list, also used to fix a finished book on this device ----------
+const ARTICLE_RULES = 'a energy => an energy\na energy-charged => an energy-charged';
+const DEFAULT_MYFIXES = `# One fix per line: wrong => right
+# Misheard names, e.g.
+# Noah nine => Noah-9
+# Swaps of your own, e.g.
+# magically => with energy
+`;
+$('myfixes').value = localStorage.getItem('cbf-myfixes') ?? DEFAULT_MYFIXES;
+$('myfixes').oninput = () => localStorage.setItem('cbf-myfixes', $('myfixes').value);
+let fxParas = [];
+const fxEsc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+$('fxRun').onclick = async () => {
+  const f = $('fxFile').files[0], rep = $('fxReport');
+  if (!f) { rep.textContent = 'Pick the book to fix first.'; return; }
+  $('fxRun').disabled = true; rep.textContent = 'Fixing…';
+  try {
+    const my = parseSwaps($('myfixes').value);
+    const sets = $('fxLists').checked ? [parseSwaps($('swears').value), parseSwaps($('magic').value), parseSwaps(ARTICLE_RULES), my] : [my];
+    const counts = new Map(); fxParas = [];
+    const fix = t => { for (const r of sets) t = applySwaps(t, r, counts); return t; };
+    const base = f.name.replace(/\.(epub|txt)$/i, '').replace(/ \((clean|fixed)\)$/, '');
+    if (/\.txt$/i.test(f.name) || f.type === 'text/plain') {
+      const out = (await f.text()).split('\n').map(fix);
+      fxParas = out.filter(l => l.trim());
+      save(new Blob([out.join('\n')], { type: 'text/plain;charset=utf-8' }), base + ' (fixed).txt');
+    } else {
+      const zip = await JSZip.loadAsync(f);
+      const names = Object.keys(zip.files).filter(n => /\.(xhtml|html|htm)$/i.test(n) && !zip.files[n].dir);
+      for (const n of names) {
+        const src = await zip.file(n).async('string');
+        let dom = new DOMParser().parseFromString(src, 'application/xhtml+xml'), xml = true;
+        if (dom.getElementsByTagName('parsererror').length) { dom = new DOMParser().parseFromString(src, 'text/html'); xml = false; }
+        const root = dom.body || dom.getElementsByTagName('body')[0] || dom.documentElement;
+        const w = dom.createTreeWalker(root, NodeFilter.SHOW_TEXT); const nodes = []; let t;
+        while ((t = w.nextNode())) nodes.push(t);
+        for (const node of nodes) { const v = fix(node.nodeValue); if (v !== node.nodeValue) node.nodeValue = v; }
+        for (const el of root.querySelectorAll('p,h1,h2,h3,h4,li,blockquote')) { const s = el.textContent.trim(); if (s) fxParas.push(s); }
+        let out = xml ? new XMLSerializer().serializeToString(dom) : '<!DOCTYPE html>\n' + dom.documentElement.outerHTML;
+        if (xml && !/^<\?xml/.test(out)) out = '<?xml version="1.0" encoding="utf-8"?>\n' + out;
+        zip.file(n, out);
+      }
+      zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+      save(await zip.generateAsync({ type: 'blob', mimeType: 'application/epub+zip', compression: 'DEFLATE' }), base + ' (fixed).epub');
+    }
+    const total = [...counts.values()].reduce((a, b) => a + b, 0);
+    const mine = my.map(r => r.from), unused = mine.filter(x => !counts.get(x));
+    const lines = [...counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => `<li>${fxEsc(k)}: ${n}</li>`).join('');
+    rep.innerHTML = `<b>Done: ${total} change${total === 1 ? '' : 's'}.</b> The fixed copy is in your downloads as “${fxEsc(base)} (fixed)”.` +
+      (lines ? `<ul>${lines}</ul>` : '') +
+      (unused.length ? `<p>Not found anywhere: ${unused.map(fxEsc).join(', ')}. Check the spelling, or use “Look up” to see how it's written.</p>` : '');
+  } catch (e) { console.error(e); rep.textContent = 'Something went wrong: ' + e.message; }
+  $('fxRun').disabled = false;
+};
+const fxFind = () => {
+  const q = $('fxFind').value.trim(), out = $('fxFound');
+  if (!q) return;
+  if (!fxParas.length) { out.textContent = 'Fix a book first, then look up words in it.'; return; }
+  const re = new RegExp('(?<![\\w])' + escapeRe(q).replace(/ /g, '\\s+') + '(?![\\w])', 'gi');
+  const hits = [];
+  for (const p of fxParas) { re.lastIndex = 0; let m; while ((m = re.exec(p))) hits.push(p.slice(Math.max(0, m.index - 70), m.index) + '<b>' + m[0] + '</b>' + p.slice(m.index + m[0].length, m.index + m[0].length + 70)); }
+  out.innerHTML = `<b>${hits.length}</b> left in the fixed book.` + (hits.length ? '<ul>' + hits.slice(0, 15).map(h => '<li>…' + fxEsc(h).replace(/&lt;(\/?)b&gt;/g, '<$1b>') + '…</li>').join('') + '</ul>' + (hits.length > 15 ? `<p>Showing the first 15.</p>` : '') : '');
+};
+$('fxFindBtn').onclick = fxFind;
+$('fxFind').onkeydown = e => { if (e.key === 'Enter') fxFind(); };
 </script>
 <script>
 // ================= audiobook transcription =================
