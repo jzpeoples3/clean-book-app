@@ -126,12 +126,14 @@
 
   <section id="fixes">
     <h2><span class="n">✎</span>Clean up a finished book</h2>
-    <p class="hint">Pick a cleaned EPUB or TXT and press the button. It fixes the things a transcript gets wrong by itself: missing words like "a" and "the", misheard words, broken grammar, and names spelled different ways. It also swaps any swears and magic words the first pass missed. Nothing to check by hand. The fixed copy downloads as "(fixed)".</p>
+    <p class="hint">Pick a cleaned EPUB or TXT and press the button. It fixes the things a transcript gets wrong by itself: missing words like "a" and "the", misheard words, broken grammar, and names spelled different ways (for example "Isa" or "Izzah" for "Issa"). It puts quotation marks around dialogue and gives each new speaker their own paragraph, so ElevenReader picks the right voice. It also swaps any swears and magic words the first pass missed, then checks that none are left. Nothing to check by hand. The fixed copy downloads as "(fixed)".</p>
     <div class="grid2">
       <label for="fxFile">Book to clean up</label>
       <input type="file" id="fxFile" accept=".epub,.txt,text/plain,application/epub+zip">
     </div>
     <div id="fxKeyRow" class="grid2" hidden><label for="fxGroqKey">Free Groq key</label><input type="password" id="fxGroqKey" autocomplete="off" placeholder="gsk_… from console.groq.com/keys"></div>
+    <p class="hint">Each sweep reads the whole book again, so later sweeps catch what earlier ones missed. Two sweeps take roughly 30 minutes for a full book on the free AI limits.</p>
+    <label class="inline">Sweeps <select id="fxSweeps"><option>1</option><option selected>2</option><option>3</option></select></label>
     <label class="inline"><input type="checkbox" id="fxAi" checked> <b>AI tidy</b>: grammar, missing words and names (uses the free Groq key you already saved in this app; the text goes to Groq to be checked, the same as the AI check)</label>
     <div class="row"><button id="fxRun">Clean up and download</button></div>
     <progress id="fxProg" value="0" max="1" hidden></progress>
@@ -2357,28 +2359,106 @@ let fxParas = [];
 const fxEsc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 setTimeout(() => { $('fxKeyRow').hidden = !!$('sttGroqKey').value.trim(); }, 0);
 $('fxGroqKey').oninput = () => { $('sttGroqKey').value = $('fxGroqKey').value.trim(); $('sttGroqKey').dispatchEvent(new Event('input')); };
-const FIX_SYSTEM = 'You are a careful copy editor for audiobook transcripts made by speech recognition. You fix transcription mistakes without changing the story or the author\'s style. Reply with JSON only.';
-function fixPrompt(paras, names) {
+const FIX_SYSTEM = 'You are a careful copy editor for audiobook transcripts made by speech recognition. You fix transcription mistakes and mark who speaks each line, without changing the story or the author\'s style. Reply with JSON only.';
+function fixPrompt(paras, names, needLines) {
   return `Names already used in this book (keep these spellings): ${names.length ? names.join(', ') : 'none yet'}.
 
-Paragraphs (numbered):
-${paras.map((t, i) => `[${i}] ${t}`).join('\n')}
+Paragraphs (numbered${needLines ? '; * marks a paragraph that has no quotation marks yet' : ''}):
+${paras.map((t, i) => `[${i}]${needLines && !/["“”]/.test(t) ? '*' : ''} ${t}`).join('\n')}
 
 Return JSON exactly like:
 {"names":["every character, place or thing name in these paragraphs, spelled the way the book should spell it"],
- "edits":[{"p":paragraph number,"from":"exact words copied from the paragraph","to":"replacement"}]}
+ "edits":[{"p":paragraph number,"from":"exact words copied from the paragraph","to":"replacement"}]${needLines ? `,
+ "lines":[{"p":paragraph number,"speaker":"Name","start":"first 4 spoken words","end":"last 4 spoken words"}]` : ''}}
 
-Rules:
-- Fix only transcription mistakes: a missing article or small word (a, an, the, to, of, was, is, and), a misheard or wrong word that makes no sense, a wrong word form or tense slip, doubled words, and broken grammar.
+Rules for "edits":
+- Fix transcription mistakes: every missing article or small word (a, an, the, to, of, was, is, and, his, her), a misheard or wrong word that makes no sense, a wrong word form or tense slip, doubled words, and broken grammar. Read every sentence; transcripts often drop "a" and "the".
 - Make names consistent: when a name is spelled or written differently from the names above (including numbers, e.g. "Noah nine" vs "Noah-9"), use the spelling above.
-- Keep the author's voice, slang, sentence fragments and casual dialogue. Never change what happens, who does it, or the meaning. Don't add or remove sentences.
-- Copy "from" exactly from the paragraph, a short phrase of at most 12 words with enough words to be unique in that paragraph.
-- Use [] when nothing needs fixing.`;
+- Rewrite any magic or spell wording as energy wording: "magic" -> "energy", "magical" -> "energy-charged", "spell" -> "energy call", "cast a spell" -> "made an energy call", "wizard"/"witch"/"mage"/"sorcerer" -> "surge caller", "mana" -> "energy". Replace any swear or crude word with a mild one (dang, darn, heck, crud, jerk, gosh, shoot).
+- Keep the author's voice, slang, sentence fragments and casual dialogue. Never change what happens, who does it, or the meaning. Don't add or remove sentences, and don't add or move quotation marks.
+- Copy "from" exactly from the paragraph, a short phrase of at most 12 words with enough words to be unique in that paragraph.${needLines ? `
+Rules for "lines" (only paragraphs marked *):
+- List every stretch of words spoken aloud (or said telepathically) by a character, in order. Narration and "he said" tags are not part of a line.
+- Copy "start" and "end" exactly from the paragraph. For a short line they can overlap.
+- Use each character's usual name from the names above. Use "Unknown" if you truly can't tell.` : ''}
+- Use [] when there is nothing to list.`;
+}
+// put quotes around spoken words; give each new speaker a new paragraph (returns the pieces)
+function fxQuote(t, ls) {
+  if (/["“”]/.test(t) || !ls.length) return null;
+  const ws = wordsWithPos(t); const spans = []; let from = 0;
+  for (const l of ls) {
+    if (typeof l.start !== 'string' || typeof l.end !== 'string') continue;
+    const a0 = findSeq(ws, l.start, from); if (a0 < 0) continue;
+    const endPh = l.end.split(/\s+/).filter(Boolean);
+    let z = findSeq(ws, l.end, a0); z = z < 0 ? Math.min(ws.length - 1, a0 + Math.max(0, l.start.split(/\s+/).length - 1)) : Math.min(ws.length - 1, z + Math.max(1, endPh.length) - 1);
+    spans.push({ s: ws[a0].s, e: ws[z].e, who: String(l.speaker || 'Unknown') }); from = z + 1;
+  }
+  if (!spans.length) return null;
+  const cuts = new Set();
+  for (let k = 1; k < spans.length; k++) {
+    const prev = spans[k - 1], sp = spans[k];
+    if (sp.who === prev.who || /^unknown$/i.test(sp.who) || /^unknown$/i.test(prev.who)) continue;
+    const gap = t.slice(prev.e, sp.s); let cut = -1;
+    const re = /[.!?…]+["”’)]*\s+/g; let m; while ((m = re.exec(gap))) cut = prev.e + m.index + m[0].length;
+    if (cut < 0 && /^[\s,;:—–-]*$/.test(gap)) cut = sp.s;
+    if (cut > 0) cuts.add(cut);
+  }
+  let out = '', pos = 0;
+  const pieces = [];
+  const push = upto => { out += t.slice(pos, upto); pos = upto; };
+  for (const sp of spans) {
+    for (const c of [...cuts].filter(c => c > pos && c <= sp.s).sort((a, b) => a - b)) { push(c); pieces.push(out); out = ''; }
+    push(sp.s); out += '“' + t.slice(sp.s, sp.e).replace(/^["“]|["”]$/g, '') + '”'; pos = sp.e;
+  }
+  out += t.slice(pos); pieces.push(out);
+  return pieces.map(x => x.trim().replace(/^[,;:]\s*/, '')).filter(Boolean);
+}
+const fxLev = (a, b) => { const d = Array.from({ length: a.length + 1 }, (_, i) => [i]); for (let j = 1; j <= b.length; j++) d[0][j] = j; for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++) d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)); return d[a.length][b.length]; };
+const fxSound = w => w.toLowerCase().replace(/zz|z/g, 's').replace(/(.)\1+/g, '$1').replace(/h$/, '').replace(/^e/, 'i');
+// find names written several ways ("Isa", "Izzah" for "Issa"); the AI confirms each before it is changed
+async function fxNameVariants(texts, known) {
+  const tot = new Map(), mid = new Map(), ex = new Map();
+  for (const t of texts) {
+    const re = /(^|[^A-Za-z'’])([A-Z][A-Za-z'’-]{1,})/g; let m;
+    while ((m = re.exec(t))) {
+      const w = m[2].replace(/['’]s$/, ''); if (w.length < 3) continue;
+      tot.set(w, (tot.get(w) || 0) + 1);
+      const before = t.slice(0, m.index + m[1].length).trimEnd();
+      if (before && !/[.!?…"“”:]$/.test(before)) mid.set(w, (mid.get(w) || 0) + 1);
+      if (!ex.has(w)) { const i = m.index + m[1].length; ex.set(w, t.slice(Math.max(0, i - 80), i + w.length + 80)); }
+    }
+  }
+  const isName = w => (mid.get(w) || 0) >= 3 && (mid.get(w) || 0) / tot.get(w) >= 0.3 && w !== w.toUpperCase();
+  const canon = [...tot].filter(([w, n]) => n >= 15 && isName(w)).sort((a, b) => b[1] - a[1]).map(x => x[0]);
+  for (const k of known) if (tot.has(k) && !canon.includes(k)) canon.push(k);
+  const pairs = [];
+  for (const [w, n] of tot) {
+    if (canon.includes(w) && w !== w.toUpperCase()) continue;
+    for (const c of canon) {
+      if (c === w || n * 3 > tot.get(c)) continue;
+      const a = w.toLowerCase(), b = c.toLowerCase(); if (a === b) { if (w === w.toUpperCase()) continue; }
+      const lim = b.length >= 7 ? 2 : 1;
+      if (a !== b && (fxSound(a) === fxSound(b) || fxLev(a, b) <= lim)) { pairs.push({ variant: w, name: c, n, example: ex.get(w) }); break; }
+    }
+  }
+  if (!pairs.length) return [];
+  const map = [];
+  for (let i = 0; i < pairs.length; i += 40) {
+    const batch = pairs.slice(i, i + 40);
+    const r = await aiCall(`A speech-recognition transcript of a novel spells some names several ways. For each pair, decide if the "variant" is a misspelling of the main "name" (the same character, place or thing). Answer "no" when it is a different name or an ordinary word.
+
+${batch.map((p, k) => `${k}. variant "${p.variant}" (${p.n}x) vs name "${p.name}" (${tot.get(p.name)}x). Example: …${p.example.replace(/\s+/g, ' ')}…`).join('\n')}
+
+Return JSON exactly like: {"same":[pair numbers that are misspellings]}`, FIX_SYSTEM);
+    for (const k of r.same || []) if (batch[+k]) map.push(batch[+k]);
+  }
+  return map;
 }
 $('fxRun').onclick = async () => {
   const f = $('fxFile').files[0], rep = $('fxReport'), prog = $('fxProg');
   if (!f) { rep.textContent = 'Pick the book to clean up first.'; return; }
-  const useAi = $('fxAi').checked;
+  const useAi = $('fxAi').checked, sweeps = Math.max(1, Math.min(3, +$('fxSweeps').value || 2));
   if (useAi && !$('sttGroqKey').value.trim()) { $('fxKeyRow').hidden = false; rep.textContent = 'The AI tidy needs your free Groq key. Paste it in the box above (get one at console.groq.com/keys), or untick AI tidy.'; return; }
   $('fxRun').disabled = true; rep.textContent = 'Reading the book…';
   try {
@@ -2388,11 +2468,11 @@ $('fxRun').onclick = async () => {
     const swap = t => { for (const r of sets) t = applySwaps(t, r, counts); return t; };
     const base = f.name.replace(/\.(epub|txt)$/i, '').replace(/ \((clean|fixed)\)$/, '');
     const isTxt = /\.txt$/i.test(f.name) || f.type === 'text/plain';
-    // units: [{ get(), set(v) }] one per paragraph, so the AI and the word lists edit the same text
-    const units = []; let zip = null, files = [], lines = null;
+    // units: one per paragraph, so the AI and the word lists edit the same text
+    let units = []; let zip = null, files = [], lines = null;
     if (isTxt) {
       lines = (await f.text()).split('\n');
-      lines.forEach((l, i) => { if (l.trim()) units.push({ get: () => lines[i], set: v => { lines[i] = v; } }); });
+      lines.forEach((l, i) => { if (l.trim()) units.push({ get: () => lines[i], set: v => { lines[i] = v; }, split: ps => { lines[i] = ps.join('\n\n'); } }); });
     } else {
       zip = await JSZip.loadAsync(f);
       const names = Object.keys(zip.files).filter(n => /\.(xhtml|html|htm)$/i.test(n) && !zip.files[n].dir).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -2411,46 +2491,87 @@ $('fxRun').onclick = async () => {
           blocks.get(blk).push(t);
         }
         for (const [blk, nodes] of blocks) {
-          if (nodes.length === 1) { const node = nodes[0]; units.push({ get: () => node.nodeValue, set: v => { node.nodeValue = v; } }); }
-          else for (const node of nodes) units.push({ get: () => node.nodeValue, set: v => { node.nodeValue = v; }, part: true }); // italics etc: word lists only
+          if (nodes.length === 1) {
+            const node = nodes[0];
+            const u = { get: () => node.nodeValue, set: v => { node.nodeValue = v; } };
+            if (/^p$/i.test(blk.localName) && node.parentNode === blk) u.split = ps => {
+              node.nodeValue = ps[0]; let after = blk;
+              for (const x of ps.slice(1)) { const np = blk.cloneNode(false); np.appendChild(dom.createTextNode(x)); after.parentNode.insertBefore(np, after.nextSibling); after.parentNode.insertBefore(dom.createTextNode('\n'), np); after = np; }
+            };
+            if (/^h\d$/i.test(blk.localName)) u.heading = true;
+            units.push(u);
+          } else for (const node of nodes) units.push({ get: () => node.nodeValue, set: v => { node.nodeValue = v; }, part: true }); // italics etc: word lists only
         }
       }
     }
     // 1. word lists (swears, energy calls, your fixes)
     for (const u of units) { const v = swap(u.get()); if (v !== u.get()) u.set(v); }
-    // 2. AI tidy, in chunks of about 1,500 words
-    let aiFixed = 0, aiChunks = 0, aiFailed = 0; const nameCount = new Map();
+    let aiFixed = 0, aiQuoted = 0, aiSplit = 0, aiFailed = 0, aiChunks = 0, nameFixes = [];
+    const nameCount = new Map();
+    const todo = () => units.filter(u => !u.part && !u.heading && /\w/.test(u.get()));
+    const applyEdit = (u, x) => {
+      if (typeof x.from !== 'string' || typeof x.to !== 'string' || !x.from || x.from === x.to) return;
+      if (x.from.split(/\s+/).length > 14 || Math.abs(x.to.length - x.from.length) > 40 || /["“”]/.test(x.to) !== /["“”]/.test(x.from)) return; // only small, local fixes
+      const t = u.get(); const at = t.indexOf(x.from) >= 0 ? t.indexOf(x.from) : t.toLowerCase().indexOf(x.from.toLowerCase());
+      if (at < 0) return;
+      const orig = t.slice(at, at + x.from.length); let to = x.to;
+      if (/^[A-Z]/.test(orig) && /^[a-z]/.test(to)) to = to[0].toUpperCase() + to.slice(1);
+      const n = t.split(orig).length - 1; // every copy of that exact phrase in the paragraph
+      u.set(swap(t.split(orig).join(to))); aiFixed += n;
+    };
     if (useAi) {
-      const todo = units.filter(u => !u.part && /\w/.test(u.get()));
-      prog.hidden = false; prog.max = todo.length; prog.value = 0;
-      let i = 0;
-      while (i < todo.length) {
-        let j = i, words = 0;
-        while (j < todo.length && (words < 1500 || j === i)) { words += todo[j].get().split(/\s+/).length; j++; }
-        const chunk = todo.slice(i, j), paras = chunk.map(u => u.get().replace(/\s+/g, ' ').trim());
-        const known = [...nameCount].sort((a, b) => b[1] - a[1]).slice(0, 80).map(x => x[0]);
-        rep.textContent = `AI tidy: ${Math.round(100 * i / todo.length)}% done, ${aiFixed} fixes so far…`;
-        try {
-          const r = await aiCall(fixPrompt(paras, known), FIX_SYSTEM); aiChunks++;
-          for (const nm of r.names || []) if (typeof nm === 'string' && nm.trim() && nm.length < 40) nameCount.set(nm.trim(), (nameCount.get(nm.trim()) || 0) + 1);
-          for (const x of r.edits || []) {
-            const k = +x.p; if (!Number.isInteger(k) || !chunk[k] || typeof x.from !== 'string' || typeof x.to !== 'string' || !x.from || x.from === x.to) continue;
-            if (x.from.split(/\s+/).length > 14 || Math.abs(x.to.length - x.from.length) > 40) continue; // only small, local fixes
-            const u = chunk[k], t = u.get(); const at = t.indexOf(x.from) >= 0 ? t.indexOf(x.from) : t.toLowerCase().indexOf(x.from.toLowerCase());
-            if (at < 0) continue;
-            const orig = t.slice(at, at + x.from.length); let to = x.to;
-            if (/^[A-Z]/.test(orig) && /^[a-z]/.test(to)) to = to[0].toUpperCase() + to.slice(1);
-            const n = t.split(orig).length - 1; // every copy of that exact phrase in the paragraph
-            u.set(swap(t.split(orig).join(to))); aiFixed += n;
-          }
-        } catch (e) { console.warn('AI tidy chunk failed', e); aiFailed++; if (/401/.test(e.message)) throw new Error('Groq did not accept the key. Check the key and try again.'); }
-        i = j; prog.value = i;
+      prog.hidden = false;
+      for (let sweep = 1; sweep <= sweeps; sweep++) {
+        const list = todo(); prog.max = list.length; prog.value = 0;
+        let i = 0;
+        while (i < list.length) {
+          let j = i, words = 0;
+          while (j < list.length && (words < 1400 || j === i)) { words += list[j].get().split(/\s+/).length; j++; }
+          const chunk = list.slice(i, j), paras = chunk.map(u => u.get().replace(/\s+/g, ' ').trim());
+          const needLines = chunk.some(u => u.split && !/["“”]/.test(u.get()));
+          const known = [...nameCount].sort((a, b) => b[1] - a[1]).slice(0, 80).map(x => x[0]);
+          rep.textContent = `Sweep ${sweep} of ${sweeps}: ${Math.round(100 * i / list.length)}% done. So far ${aiFixed} fixes, ${aiQuoted} paragraphs of dialogue marked, ${aiSplit} speakers split out…`;
+          try {
+            const r = await aiCall(fixPrompt(paras, known, needLines), FIX_SYSTEM); aiChunks++;
+            for (const nm of r.names || []) if (typeof nm === 'string' && nm.trim() && nm.length < 40) nameCount.set(nm.trim(), (nameCount.get(nm.trim()) || 0) + 1);
+            for (const x of r.edits || []) { const k = +x.p; if (Number.isInteger(k) && chunk[k]) applyEdit(chunk[k], x); }
+            if (needLines) {
+              const byP = new Map(); for (const l of r.lines || []) { const k = +l.p; if (Number.isInteger(k) && chunk[k]) (byP.get(k) || byP.set(k, []).get(k)).push(l); }
+              for (const [k, ls] of byP) {
+                const u = chunk[k]; if (!u.split) continue;
+                const ps = fxQuote(u.get(), ls); if (!ps) continue;
+                aiQuoted++; if (ps.length > 1) aiSplit += ps.length - 1;
+                u.split(ps);
+              }
+            }
+          } catch (e) { console.warn('AI tidy chunk failed', e); aiFailed++; if (/401/.test(e.message)) throw new Error('Groq did not accept the key. Check the key and try again.'); }
+          i = j; prog.value = i;
+        }
+        // rebuild the paragraph list after splits (the new paragraphs get checked in the next sweep)
+        if (!isTxt) units = rebuildUnits(files, units);
+        // names spelled several ways, after the first sweep
+        if (sweep === 1) {
+          rep.textContent = 'Checking names spelled different ways…';
+          try {
+            nameFixes = await fxNameVariants(todo().map(u => u.get()), [...nameCount.keys()]);
+            if (nameFixes.length) { const r = parseSwaps(nameFixes.map(x => `${x.variant} => ${x.name}`).join('\n')); for (const u of units) { const v = applySwaps(u.get(), r, null); if (v !== u.get()) u.set(v); } }
+          } catch (e) { console.warn('name check failed', e); }
+        }
+      }
+      // final check: any magic or swear words still left get one more focused look
+      const hits = todo().filter(u => fxLeftovers([u.get()]).total);
+      if (hits.length) {
+        rep.textContent = `Last check: ${hits.length} paragraphs still have magic or swear words…`;
+        for (let i = 0; i < hits.length; i += 25) {
+          const chunk = hits.slice(i, i + 25);
+          try { const r = await aiCall(fixPrompt(chunk.map(u => u.get()), [...nameCount.keys()].slice(0, 80), false), FIX_SYSTEM); for (const x of r.edits || []) { const k = +x.p; if (Number.isInteger(k) && chunk[k]) applyEdit(chunk[k], x); } } catch (e) { aiFailed++; }
+        }
       }
       prog.hidden = true;
     }
     // 3. save
     if (isTxt) {
-      fxParas = lines.filter(l => l.trim());
+      fxParas = lines.join('\n').split(/\n+/).filter(l => l.trim());
       save(new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' }), base + ' (fixed).txt');
     } else {
       for (const { n, dom, xml } of files) {
@@ -2465,12 +2586,51 @@ $('fxRun').onclick = async () => {
     }
     const swaps = [...counts.values()].reduce((a, b) => a + b, 0);
     const list = [...counts].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, n]) => `${fxEsc(k)} (${n})`).join(', ');
+    const left = fxLeftovers(fxParas);
+    const q = fxParas.filter(t => /[“"]/.test(t)).length;
     rep.innerHTML = `<b>Done.</b> “${fxEsc(base)} (fixed)” is in your downloads.<br>` +
-      (useAi ? `AI tidy fixed ${aiFixed} spots (grammar, missing words, names)${aiFailed ? `; ${aiFailed} of ${aiChunks + aiFailed} parts couldn't be checked, run it again on the fixed copy to finish them` : ''}.<br>` : '') +
-      `Word swaps: ${swaps}${list ? ' — ' + list : ''}.`;
+      (useAi ? `${sweeps} sweep${sweeps > 1 ? 's' : ''}: ${aiFixed} grammar, missing-word and name fixes; dialogue marked in ${aiQuoted} paragraphs; ${aiSplit} new paragraphs for a change of speaker.${aiFailed ? ` ${aiFailed} parts couldn't be checked (AI busy), so run it again on the fixed copy to finish them.` : ''}<br>` : '') +
+      (nameFixes.length ? `Names made consistent: ${nameFixes.map(x => `${fxEsc(x.variant)} → ${fxEsc(x.name)} (${x.n})`).join(', ')}.<br>` : '') +
+      `Word swaps: ${swaps}${list ? ' (' + list + ')' : ''}.<br>` +
+      `Paragraphs with dialogue marks: ${q}.<br>` +
+      (left.total ? `<span class="warn">Still in the book: ${left.list.map(([w, n]) => `${fxEsc(w)} (${n})`).join(', ')}. Use “Look up” below to see where.</span>` : `Check passed: no magic or swear words left.`);
   } catch (e) { console.error(e); rep.textContent = 'Something went wrong: ' + e.message; $('fxProg').hidden = true; }
   $('fxRun').disabled = false;
 };
+function rebuildUnits(files, old) {
+  // after paragraph splits, re-read every paragraph from the pages
+  const units = [];
+  for (const { dom } of files) {
+    const root = dom.body || dom.getElementsByTagName('body')[0] || dom.documentElement;
+    const w = dom.createTreeWalker(root, NodeFilter.SHOW_TEXT); let t; const blocks = new Map();
+    while ((t = w.nextNode())) {
+      const blk = t.parentNode.closest ? t.parentNode.closest('p,h1,h2,h3,h4,h5,h6,li,blockquote,div') : null;
+      if (!blk) { const node = t; if (/\w/.test(node.nodeValue)) units.push({ get: () => node.nodeValue, set: v => { node.nodeValue = v; } }); continue; }
+      if (!blocks.has(blk)) blocks.set(blk, []); blocks.get(blk).push(t);
+    }
+    for (const [blk, nodes] of blocks) {
+      if (nodes.length === 1) {
+        const node = nodes[0]; const u = { get: () => node.nodeValue, set: v => { node.nodeValue = v; } };
+        if (/^p$/i.test(blk.localName) && node.parentNode === blk) u.split = ps => {
+          node.nodeValue = ps[0]; let after = blk;
+          for (const x of ps.slice(1)) { const np = blk.cloneNode(false); np.appendChild(dom.createTextNode(x)); after.parentNode.insertBefore(np, after.nextSibling); after.parentNode.insertBefore(dom.createTextNode('\n'), np); after = np; }
+        };
+        if (/^h\d$/i.test(blk.localName)) u.heading = true;
+        units.push(u);
+      } else for (const node of nodes) units.push({ get: () => node.nodeValue, set: v => { node.nodeValue = v; }, part: true });
+    }
+  }
+  return units;
+}
+// magic and swear words still in the text (the words the swap lists are meant to remove)
+function fxLeftovers(texts) {
+  const words = new Set(['magic', 'magical', 'magically', 'mana', 'spell', 'spells', 'spellcaster', 'spellcasting', 'wizard', 'wizards', 'witch', 'witches', 'sorcerer', 'sorcery', 'mage', 'mages', 'warlock', 'incantation']);
+  for (const line of $('swears').value.split('\n')) { const m = line.match(/^\s*([A-Za-z'’]+)\s*=>/); if (m) words.add(m[1].toLowerCase()); }
+  const c = new Map();
+  for (const t of texts) for (const m of t.matchAll(/[A-Za-z'’]+/g)) { const w = m[0].toLowerCase(); if (words.has(w)) c.set(w, (c.get(w) || 0) + 1); }
+  const list = [...c].sort((a, b) => b[1] - a[1]);
+  return { total: list.reduce((a, b) => a + b[1], 0), list };
+}
 const fxFind = () => {
   const q = $('fxFind').value.trim(), out = $('fxFound');
   if (!q) return;
