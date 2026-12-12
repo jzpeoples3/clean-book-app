@@ -816,6 +816,12 @@ casting [his|her|their|my|your|its|our] spell => making $1 energy call
 cast [his|her|their|my|your|its|our] spell => made $1 energy call
 casting [his|her|their|my|your|its|our] spells => making $1 energy calls
 cast [his|her|their|my|your|its|our] spells => made $1 energy calls
+magic spells => energy calls
+magic spell => energy call
+magic users => energy callers || surge callers || callers
+magic user => energy caller || surge caller || caller
+magical => energy-charged
+magic => energy
 incantations => energy calls
 incantation => energy call
 cantrips => minor energy calls
@@ -1085,7 +1091,7 @@ async function runAll(analyze, quiet) {
     await applyAi();
     const swapRules = parseSwaps($('swears').value);
     const magicRules = parseSwaps($('magic').value);
-    const ARTICLE_FIX = parseSwaps('a energy => an energy');
+    const ARTICLE_FIX = parseSwaps('a energy => an energy\na energy-charged => an energy-charged');
     const swearCounts = new Map(), magicCounts = new Map();
     const swearChanges = [], magicChanges = [];
     let paraCount = 0;
