@@ -2075,7 +2075,7 @@ function whenText(t) { const d = new Date(t), tm = d.toLocaleTimeString([], { ho
 async function aiSleepUntil(t, why) {
   if (window.cbfMaxWait && t - Date.now() > window.cbfMaxWait && typeof FxWait === 'function') throw new FxWait(t);
   aiWaitUntil = t; try {
-  while (Date.now() < t) { aiStatus(`${why} Next AI check ${whenText(t)}.${t - Date.now() > 180000 ? ' Voicing carries on without it meanwhile.' : ''}`); await new Promise(r => setTimeout(r, Math.min(15000, t - Date.now()))); }
+  while (Date.now() < t) { if (fxWaitSay) fxWaitSay(`${why} Carrying on ${whenText(t)}.`); aiStatus(`${why} Next AI check ${whenText(t)}.${t - Date.now() > 180000 ? ' Voicing carries on without it meanwhile.' : ''}`); await new Promise(r => setTimeout(r, Math.min(15000, t - Date.now()))); }
   } finally { aiWaitUntil = 0; beat(); }
 }
 const AI_SYSTEM = `You help turn audiobook transcripts and ebook text into a full-cast audiobook script. You find every piece of spoken dialogue, decide which character says it, the point-of-view character, and game-style System messages. Reply with JSON only.`;
@@ -2118,11 +2118,11 @@ async function aiCall(prompt, system = AI_SYSTEM) {
     if (mi < 0) { const t = Math.min(...whens); await aiSleepUntil(t, 'Pacing to stay under the free AI limits.'); mi = whens.indexOf(t); }
     const model = models[mi];
     aiRecord(model, est); // reserve it now, so parallel requests don't overshoot the limit
-    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
+    let res; try { res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, signal: AbortSignal.timeout ? AbortSignal.timeout(120000) : undefined,
       body: JSON.stringify({ model, temperature: 0.1, max_tokens: 3000, ...(/gpt-oss/.test(model) ? { reasoning_effort: 'low' } : {}), response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: system }, { role: 'user', content: prompt }] })
-    });
+    }); } catch (e) { if (e instanceof FxWait) throw e; console.warn('AI request failed or timed out, trying again', e); await new Promise(r => setTimeout(r, 5000)); continue; } // no answer in 2 minutes, or the connection dropped
     if (res.status === 429) { aiRecord(model, AI_LIMITS.tpm); const ra = +(res.headers.get && res.headers.get('retry-after')) || 30; await aiSleepUntil(Date.now() + ra * 1000, 'The free AI limit was reached.'); continue; }
     if (!res.ok) {
       const t = await res.text(); if (res.status >= 500) { await new Promise(r => setTimeout(r, 5000)); continue; }
@@ -2477,12 +2477,16 @@ Return JSON exactly like: {"same":[pair numbers that are misspellings]}`, FIX_SY
 // ---------- the cleanup itself: saves its progress as it goes, so a long book picks up where it stopped ----------
 // Used by the button below, and by the GitHub helper that keeps cleaning after this page is closed.
 class FxWait extends Error { constructor(until) { super('waiting for the free AI limit to reset'); this.until = until; } }
+let fxWaitSay = null; // the cleanup box's message line, while a cleanup is running
 const fxKey = f => `fx|${f.name}|${f.size}|${f.lastModified}|`;
 const fxIsTodo = u => !u.part && !u.heading && /\w/.test(u.get());
 // o: { useAi, sweeps, resume: saved progress or null, checkpoint: async state => {}, every: ms between saves, say: text => {}, prog: (value, max) => {}, stop: () => true to save and stop }
 async function fxClean(f, o) {
-  const useAi = o.useAi, sweeps = o.sweeps, R = o.resume || null;
   const say = o.say || (() => {}), prog = o.prog || (() => {}), every = o.every ?? 20000;
+  try { return await fxCleanRun(f, o, say, prog, every); } finally { fxWaitSay = null; }
+}
+async function fxCleanRun(f, o, say, prog, every) {
+  const useAi = o.useAi, sweeps = o.sweeps, R = o.resume || null;
   const my = parseSwaps($('myfixes').value);
   const sets = [parseSwaps($('swears').value), parseSwaps($('magic').value), parseSwaps(ARTICLE_RULES), my];
   const counts = new Map(R ? R.counts : []); fxParas = [];
@@ -2531,6 +2535,7 @@ async function fxClean(f, o) {
     return k < 0 ? i : k;
   };
   let lastSave = Date.now(), status = '';
+  fxWaitSay = t => say(`${status} ${t}`); // e.g. waiting for the free AI limit
   const save = async (where, force) => {
     if (!o.checkpoint || (!force && Date.now() - lastSave < every)) return;
     lastSave = Date.now();
@@ -2761,11 +2766,11 @@ async function ghList() {
       let how, btn = '';
       if (done) { how = '✓ Done ' + new Date(done.finished).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); btn = `<button class="secondary" data-dl="${fxEsc(id)}" data-name="${fxEsc(done.name)}">Download</button>`; }
       else if (!st) how = 'Starting… (GitHub takes a minute to begin)';
-      else if (st.state === 'waiting') how = `Waiting for the free AI limit to reset; it starts again by itself ${whenText(st.until)}.`;
+      else if (st.state === 'waiting') how = `<progress value="${+st.pct || 0}" max="100"></progress><b>${+st.pct || 0}%</b> Waiting for the free AI limit to reset; it starts again by itself ${whenText(st.until)}.`;
       else if (st.state === 'error') { how = '<span class="warn">Stopped: ' + fxEsc(st.text) + '</span>'; btn = `<button class="secondary" data-again="${fxEsc(id)}">Carry on</button>`; }
       else {
         const quiet = Date.now() - (st.at || 0);
-        how = fxEsc(st.text || 'Working…') + (quiet > 20 * 60e3 ? ` <span class="warn">(no news for ${Math.round(quiet / 60e3)} minutes)</span>` : '');
+        how = `<progress value="${+st.pct || 0}" max="100"></progress><b>${+st.pct || 0}%</b> ` + fxEsc(st.text || 'Working…') + (quiet > 20 * 60e3 ? ` <span class="warn">(no news for ${Math.round(quiet / 60e3)} minutes)</span>` : '');
         if (quiet > 20 * 60e3) btn = `<button class="secondary" data-again="${fxEsc(id)}">Carry on</button>`;
       }
       return `<tr><td>${fxEsc(job.name)}</td><td>${how}</td><td>${btn}</td></tr>`;

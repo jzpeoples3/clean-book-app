@@ -97,11 +97,13 @@ async function clean(id, attempt) {
     let R = null;
     if (resume) { R = JSON.parse(resume); R.book = toBuf(R.book); for (const [k, v] of Object.entries(R.aiUse || {})) localStorage.setItem(k, v); }
     const f = new File([toBuf(bookB64)], job.name, { type: job.type || '', lastModified: 0 });
-    let timeUp = false, last = 0, said = '';
+    let timeUp = false, last = 0, said = '', frac = 0;
+    // one bar for the whole book: each sweep is an equal share, the last check is the final 2%
+    const overall = () => { if (/^Last check/.test(said)) return 98; const m = said.match(/Sweep (\d+) of (\d+)/); if (!m) return R ? null : 0; return Math.min(97, Math.round(97 * ((+m[1] - 1) + frac) / +m[2])); };
     try {
       const out = await fxClean(f, { useAi: job.useAi, sweeps: job.sweeps, resume: R, every,
         stop: () => { if (Date.now() - last > 60e3) { last = Date.now(); window.cbfTimeUp().then(v => { timeUp = v; }); } return timeUp; },
-        say: t => { said = t; window.cbfSay(t); }, prog: (v, max) => window.cbfSay(said, max ? Math.round(100 * v / max) : 0),
+        say: t => { said = t; window.cbfSay(t, overall()); }, prog: (v, max) => { frac = max ? v / max : 0; window.cbfSay(said, overall()); },
         checkpoint: async s => {
           const aiUse = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k.startsWith('cbf-ai-use|')) aiUse[k] = localStorage.getItem(k); }
           await window.cbfSave(JSON.stringify({ ...s, book: toB64(s.book), aiUse }));
