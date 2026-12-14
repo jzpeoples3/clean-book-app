@@ -1,0 +1,43 @@
+# Cleans one book on GitHub's computers, so it keeps going after the app's page is closed.
+# Started by the app's "Clean up on GitHub" button. The code comes from the public app repo.
+name: Clean a book
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: Job folder under jobs/
+        required: true
+      attempt:
+        description: Try number (it retries by itself up to 3 times)
+        default: '1'
+      app_ref:
+        description: Version of the app to use (for testing a change before it goes live)
+        default: main
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: clean-${{ inputs.job }}
+  cancel-in-progress: false
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: jzpeoples3/clean-book-app
+          ref: ${{ inputs.app_ref || 'main' }}
+          path: app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-save --no-audit --no-fund --prefix app/runner playwright-core@1
+      - run: node app/runner/clean-job.mjs clean "$JOB" "$ATTEMPT"
+        env:
+          JOB: ${{ inputs.job }}
+          ATTEMPT: ${{ inputs.attempt }}
+          GROQ_KEY: ${{ secrets.GROQ_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APP: app/index.html

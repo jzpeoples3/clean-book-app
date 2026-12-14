@@ -1,0 +1,24 @@
+# Hourly check that restarts books waiting for the free AI limit to reset.
+# Turned on only while a book is waiting, and it turns itself off when none are, so it costs nothing otherwise.
+name: Restart waiting books
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  wake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: jzpeoples3/clean-book-app
+          path: app
+          sparse-checkout: runner
+      - run: node app/runner/clean-job.mjs wake
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
