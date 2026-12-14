@@ -134,6 +134,7 @@
     <div id="fxKeyRow" class="grid2" hidden><label for="fxGroqKey">Free Groq key</label><input type="password" id="fxGroqKey" autocomplete="off" placeholder="gsk_… from console.groq.com/keys"></div>
     <p class="hint">Each sweep reads the whole book again, so later sweeps catch what earlier ones missed. Two sweeps take roughly 30 minutes for a full book on the free AI limits.</p>
     <label class="inline">Sweeps <select id="fxSweeps"><option>1</option><option selected>2</option><option>3</option></select></label>
+    <label class="inline"><input type="checkbox" id="aiPaid"> <b>My Groq account is pay-as-you-go</b>: skip the free-plan pacing, so a book doesn't wait for the daily limit (Groq bills you for what's used)</label>
     <label class="inline"><input type="checkbox" id="fxAi" checked> <b>AI tidy</b>: grammar, missing words and names (uses the free Groq key you already saved in this app; the text goes to Groq to be checked, the same as the AI check)</label>
     <div class="row"><button id="fxRun">Clean up and download</button> <button class="secondary" id="fxRestart" hidden>Start over</button></div>
     <progress id="fxProg" value="0" max="1" hidden></progress>
@@ -2055,8 +2056,10 @@ const aiOn = () => $('aiCheck').checked && !!$('sttGroqKey').value.trim();
 function aiStatus(t, warn) { $('aiStatus').textContent = t; $('aiStatus').className = 'hint' + (warn ? ' warn' : ''); }
 function chapterRaw(d) { return d.blocks.map(b => rawText(b)).join('\n\n'); }
 // windowed usage limiter (tokens and requests per minute and per day), kept at 99%
+const aiPaidOn = () => !!(document.getElementById('aiPaid') && document.getElementById('aiPaid').checked);
 function aiUsage(model) { const now = Date.now(); return JSON.parse(localStorage.getItem('cbf-ai-use|' + model) || '[]').filter(x => now - x[0] < 86400000); }
 function aiWhen(model, tokens) {
+  if (aiPaidOn()) return Date.now(); // paid plan: much higher limits; Groq's own "slow down" replies are still obeyed
   const u = aiUsage(model), now = Date.now();
   const sum = (ms, f) => u.filter(x => now - x[0] < ms).reduce((n, x) => n + (f ? x[1] : 1), 0);
   if (sum(86400000, true) + tokens > AI_LIMITS.tpd * 0.99 || sum(86400000, false) + 1 > AI_LIMITS.rpd * 0.99) {
@@ -2661,6 +2664,8 @@ $('fxRun').onclick = async () => {
 };
 // ---------- keep cleaning after the page is closed: the cleanup runs on GitHub (runner/clean-job.mjs) ----------
 const ghTok = () => $('ghToken').value.trim(), ghRepoName = () => $('ghRepo').value.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/+$/, '');
+$('aiPaid').checked = localStorage.getItem('cbf-ai-paid') === 'yes';
+$('aiPaid').onchange = () => localStorage.setItem('cbf-ai-paid', $('aiPaid').checked ? 'yes' : 'no');
 $('ghToken').value = localStorage.getItem('cbf-gh-token') || '';
 $('ghRepo').value = localStorage.getItem('cbf-gh-repo') || (/^([\w-]+)\.github\.io$/.test(location.hostname) ? location.hostname.split('.')[0] + '/clean-book-jobs' : '');
 $('ghToken').oninput = () => localStorage.setItem('cbf-gh-token', ghTok());
@@ -2768,7 +2773,7 @@ $('ghRun').onclick = async () => {
     // progress made on this device carries over
     const saved = await fxSaved(f);
     if (saved && saved.book) await ghPut(`jobs/${id}/resume.json`, new TextEncoder().encode(JSON.stringify({ ...saved, book: ghB64(saved.book) })), 'Progress so far');
-    const job = { name: f.name, file: `book.${isTxt ? 'txt' : 'epub'}`, type: f.type, useAi, sweeps, swears: $('swears').value, magic: $('magic').value, myfixes: $('myfixes').value, created: Date.now() };
+    const job = { name: f.name, file: `book.${isTxt ? 'txt' : 'epub'}`, type: f.type, useAi, sweeps, paid: $('aiPaid').checked, swears: $('swears').value, magic: $('magic').value, myfixes: $('myfixes').value, created: Date.now() };
     await ghPut(`jobs/${id}/job.json`, new TextEncoder().encode(JSON.stringify(job, null, 1)), `Settings for ${f.name}`);
     await ghStart(id);
     rep.textContent = `Started on GitHub${saved ? ', carrying on from the progress saved here' : ''}. You can close this page now. Come back and press “Check on my books” to see how it's going and download it when it's done.`;

@@ -94,6 +94,7 @@ async function clean(id, attempt) {
     const toB64 = buf => { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
     for (const k of ['swears', 'magic', 'myfixes']) if (typeof job[k] === 'string') $(k).value = job[k];
     $('sttGroqKey').value = key; window.cbfMaxWait = maxWait;
+    $('aiPaid').checked = !!job.paid;
     let R = null;
     if (resume) { R = JSON.parse(resume); R.book = toBuf(R.book); for (const [k, v] of Object.entries(R.aiUse || {})) localStorage.setItem(k, v); }
     const f = new File([toBuf(bookB64)], job.name, { type: job.type || '', lastModified: 0 });
