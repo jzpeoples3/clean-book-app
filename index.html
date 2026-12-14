@@ -140,10 +140,11 @@
     <div id="fxReport" class="hint"></div>
     <details id="ghBox"><summary><b>Keep cleaning after you close this page</b> (free, on GitHub)</summary>
       <p class="hint">Sends the book to your own private GitHub repo, where GitHub's computers clean it with the same steps as the button above. You can close this page or lock your phone. Come back any time and the finished copy is waiting here. If it gets interrupted it carries on from where it stopped, and if the free AI limit runs out it waits and starts again by itself.</p>
-      <details><summary>One-time setup (about 2 minutes)</summary>
+      <details><summary>One-time setup (about 3 minutes)</summary>
         <ol class="hint">
-          <li><a id="ghTokLink" target="_blank" rel="noopener" href="https://github.com/settings/personal-access-tokens/new?name=Clean+Book+jobs&amp;description=Lets+the+Clean+Audiobook+Maker+send+books+to+clean-book-jobs+and+start+the+cleanup.&amp;expires_in=366&amp;contents=write&amp;actions=write&amp;secrets=write">Make a GitHub key</a> (the details are filled in for you). Under <b>Repository access</b> choose <b>Only select repositories</b> and pick <b>clean-book-jobs</b>. Press <b>Generate token</b> and copy it.</li>
-          <li>Paste it below. It's saved on this device only. The first time you press the button, your Groq key is saved as a locked secret in that repo, so GitHub can use the free AI.</li>
+          <li><a target="_blank" rel="noopener" href="https://github.com/new?name=clean-book-jobs&amp;visibility=private&amp;description=Books+for+the+Clean+Audiobook+Maker">Make a private repo called clean-book-jobs</a> (the name is filled in; keep it <b>Private</b> and press <b>Create repository</b>). Your books only go here, where only you can see them.</li>
+          <li><a id="ghTokLink" target="_blank" rel="noopener" href="https://github.com/settings/personal-access-tokens/new?name=Clean+Book+jobs&amp;description=Lets+the+Clean+Audiobook+Maker+set+up+clean-book-jobs,+send+books+there+and+start+the+cleanup.&amp;expires_in=366&amp;contents=write&amp;actions=write&amp;secrets=write&amp;workflows=write">Make a GitHub key</a> (the details are filled in for you). Under <b>Repository access</b> choose <b>Only select repositories</b> and pick <b>clean-book-jobs</b>. Press <b>Generate token</b> and copy it.</li>
+          <li>Paste it below. It's saved on this device only. The first time you press the button, the app sets up the repo and saves your Groq key there as a locked secret, so GitHub can use the free AI.</li>
         </ol>
       </details>
       <div class="grid2">
@@ -2667,7 +2668,7 @@ $('ghRepo').oninput = () => localStorage.setItem('cbf-gh-repo', ghRepoName());
 async function ghApi(method, path, body, accept) {
   const res = await fetch(`https://api.github.com/repos/${ghRepoName()}${path}`, { method, headers: { Authorization: 'Bearer ' + ghTok(), Accept: accept || 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
   if (res.status === 401) throw new Error('GitHub did not accept the key. Make a new one with the link in the setup steps.');
-  if (res.status === 403 && !/raw/.test(accept || '')) { const t = await res.text(); throw new Error(`The GitHub key can't do this yet. Check that it has the clean-book-jobs repo picked, with Contents, Actions and Secrets set to "Read and write". (${t.slice(0, 120)})`); }
+  if (res.status === 403 && !/raw/.test(accept || '')) { const t = await res.text(); throw new Error(`The GitHub key can't do this yet. Check that it has the clean-book-jobs repo picked, with Contents, Actions, Secrets and Workflows set to "Read and write". (${t.slice(0, 120)})`); }
   return res;
 }
 async function ghRaw(path, ref) {
@@ -2720,6 +2721,33 @@ async function ghSaveGroqKey(key) {
   if (!res.ok) throw new Error(`GitHub said ${res.status} saving the Groq key`);
   localStorage.setItem('cbf-gh-groq', tag);
 }
+// the jobs repo's own files (same as runner/jobs-repo/), put there or brought up to date by the button
+const GH_REPO_FILES = {
+ ".github/workflows/clean.yml": "# Cleans one book on GitHub's computers, so it keeps going after the app's page is closed.\n# Started by the app's \"Clean up on GitHub\" button. The code comes from the public app repo.\nname: Clean a book\non:\n  workflow_dispatch:\n    inputs:\n      job:\n        description: Job folder under jobs/\n        required: true\n      attempt:\n        description: Try number (it retries by itself up to 3 times)\n        default: '1'\n      app_ref:\n        description: Version of the app to use (for testing a change before it goes live)\n        default: main\npermissions:\n  contents: write\n  actions: write\nconcurrency:\n  group: clean-${{ inputs.job }}\n  cancel-in-progress: false\njobs:\n  clean:\n    runs-on: ubuntu-latest\n    timeout-minutes: 350\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          repository: jzpeoples3/clean-book-app\n          ref: ${{ inputs.app_ref || 'main' }}\n          path: app\n      - uses: actions/setup-node@v4\n        with:\n          node-version: 20\n      - run: npm install --no-save --no-audit --no-fund --prefix app/runner playwright-core@1\n      - run: node app/runner/clean-job.mjs clean \"$JOB\" \"$ATTEMPT\"\n        env:\n          JOB: ${{ inputs.job }}\n          ATTEMPT: ${{ inputs.attempt }}\n          GROQ_KEY: ${{ secrets.GROQ_KEY }}\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n          APP: app/index.html\n",
+ ".github/workflows/wake.yml": "# Hourly check that restarts books waiting for the free AI limit to reset.\n# Turned on only while a book is waiting, and it turns itself off when none are, so it costs nothing otherwise.\nname: Restart waiting books\non:\n  schedule:\n    - cron: '17 * * * *'\n  workflow_dispatch:\npermissions:\n  contents: read\n  actions: write\njobs:\n  wake:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          repository: jzpeoples3/clean-book-app\n          path: app\n          sparse-checkout: runner\n      - run: node app/runner/clean-job.mjs wake\n        env:\n          GH_TOKEN: ${{ github.token }}\n          REPO: ${{ github.repository }}\n",
+ "README.md": "# Clean book jobs\n\nPrivate workspace for the Clean Audiobook Maker's \"Keep cleaning after you close this page\" option.\nThe app puts each book in `jobs/<id>/`, GitHub cleans it here, and the finished copy lands in the same folder.\nProgress is saved on the branch `progress/<id>` while a book is being cleaned, so a stopped run carries on where it left off.\n\nThe workflows here only start the cleaner; its code lives in the public app repo (`runner/clean-job.mjs`).\n"
+};
+async function ghSetupRepo(rep) {
+  let added = false;
+  for (const [path, text] of Object.entries(GH_REPO_FILES)) {
+    const cur = await ghApi('GET', `/contents/${path}`);
+    const info = cur.ok ? await cur.json() : null;
+    if (info && new TextDecoder().decode(Uint8Array.from(atob(info.content.replace(/\s/g, '')), c => c.charCodeAt(0))) === text) continue;
+    rep.textContent = 'Setting up your clean-book-jobs repo (first time only)…';
+    const res = await ghApi('PUT', `/contents/${path}`, { message: `Set up ${path}`, content: ghB64(new TextEncoder().encode(text)), ...(info ? { sha: info.sha } : {}) });
+    if (!res.ok) throw new Error(res.status === 404 || res.status === 403 ? 'The GitHub key needs "Workflows: Read and write" too. Make a new one with the link in the setup steps.' : `GitHub said ${res.status} setting up the repo`);
+    added = true;
+  }
+  if (added) await new Promise(r => setTimeout(r, 5000)); // GitHub takes a moment to notice new workflows
+}
+async function ghStart(id) {
+  for (let i = 0; ; i++) {
+    const d = await ghApi('POST', '/actions/workflows/clean.yml/dispatches', { ref: 'main', inputs: { job: id, attempt: '1' } });
+    if (d.ok) return;
+    if (i < 5 && (d.status === 404 || d.status === 422)) { await new Promise(r => setTimeout(r, 5000)); continue; }
+    throw new Error(`GitHub wouldn't start the cleanup (${d.status}). ${(await d.text()).slice(0, 150)}`);
+  }
+}
 $('ghRun').onclick = async () => {
   const f = $('fxFile').files[0], rep = $('ghReport');
   if (!f) { rep.textContent = 'Pick the book to clean up first (the box at the top of this section).'; return; }
@@ -2730,9 +2758,10 @@ $('ghRun').onclick = async () => {
   try {
     const repo = await ghApi('GET', '');
     if (repo.status === 404) throw new Error(`Can't find ${ghRepoName()}. Check the name, and that the GitHub key has that repo picked.`);
+    await ghSetupRepo(rep);
     if (useAi) { rep.textContent = 'Saving your Groq key as a locked secret…'; await ghSaveGroqKey(key); }
     const isTxt = /\.txt$/i.test(f.name) || f.type === 'text/plain';
-    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 13);
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15) + Math.random().toString(36).slice(2, 5);
     const id = stamp + '-' + (f.name.replace(/\.(epub|txt)$/i, '').replace(/[^\w]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'book');
     rep.textContent = 'Sending the book to GitHub…';
     await ghPut(`jobs/${id}/book.${isTxt ? 'txt' : 'epub'}`, await f.arrayBuffer(), `New book: ${f.name}`);
@@ -2741,8 +2770,7 @@ $('ghRun').onclick = async () => {
     if (saved && saved.book) await ghPut(`jobs/${id}/resume.json`, new TextEncoder().encode(JSON.stringify({ ...saved, book: ghB64(saved.book) })), 'Progress so far');
     const job = { name: f.name, file: `book.${isTxt ? 'txt' : 'epub'}`, type: f.type, useAi, sweeps, swears: $('swears').value, magic: $('magic').value, myfixes: $('myfixes').value, created: Date.now() };
     await ghPut(`jobs/${id}/job.json`, new TextEncoder().encode(JSON.stringify(job, null, 1)), `Settings for ${f.name}`);
-    const d = await ghApi('POST', '/actions/workflows/clean.yml/dispatches', { ref: 'main', inputs: { job: id, attempt: '1' } });
-    if (!d.ok) throw new Error(`GitHub wouldn't start the cleanup (${d.status}). ${(await d.text()).slice(0, 150)}`);
+    await ghStart(id);
     rep.textContent = `Started on GitHub${saved ? ', carrying on from the progress saved here' : ''}. You can close this page now. Come back and press “Check on my books” to see how it's going and download it when it's done.`;
     setTimeout(ghList, 8000);
   } catch (e) { console.error(e); rep.textContent = 'Something went wrong: ' + e.message; }
@@ -2782,8 +2810,7 @@ async function ghList() {
     };
     for (const b of out.querySelectorAll('[data-again]')) b.onclick = async () => {
       b.disabled = true;
-      const d = await ghApi('POST', '/actions/workflows/clean.yml/dispatches', { ref: 'main', inputs: { job: b.dataset.again, attempt: '1' } });
-      $('ghReport').textContent = d.ok ? 'Started again. It carries on from the saved progress.' : `GitHub wouldn't start it (${d.status}).`;
+      try { await ghStart(b.dataset.again); $('ghReport').textContent = 'Started again. It carries on from the saved progress.'; } catch (e) { $('ghReport').textContent = e.message; }
     };
   } catch (e) { out.innerHTML = '<p class="warn">' + fxEsc(e.message) + '</p>'; }
 }
